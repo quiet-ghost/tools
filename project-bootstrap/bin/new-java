@@ -1,0 +1,2075 @@
+#!/usr/bin/env bash
+
+# Unified Java Project Generator
+# Creates Maven, JavaFX, Spring Boot, or Jakarta EE projects
+# 
+# Usage: 
+#   new-java                        - Interactive mode (all prompts)
+#   new-java <project-name>         - Skip project name prompt
+#   new-java <project-name> <Main>  - Skip project name and main class prompts
+#
+# Examples:
+#   new-java                        - Fully interactive
+#   new-java my-app                 - Use "my-app" as project name
+#   new-java my-app MyApplication   - Use "my-app" and "MyApplication" as main class
+
+set -e
+
+# ============================================================================
+# Rose Pine Color Scheme
+# ============================================================================
+BASE="#191724"
+SURFACE="#1f1d2e"
+OVERLAY="#26233a"
+MUTED="#6e6a86"
+SUBTLE="#908caa"
+TEXT="#e0def4"
+LOVE="#eb6f92"
+GOLD="#f6c177"
+ROSE="#ebbcba"
+PINE="#31748f"
+FOAM="#9ccfd8"
+IRIS="#c4a7e7"
+HIGHLIGHT_LOW="#21202e"
+HIGHLIGHT_MED="#403d52"
+HIGHLIGHT_HIGH="#524f67"
+
+# ============================================================================
+# Utility Functions
+# ============================================================================
+
+gum_header() {
+    gum style \
+        --foreground "$IRIS" \
+        --border "rounded" \
+        --border-foreground "$PINE" \
+        --align "center" \
+        --padding "1 4" \
+        --margin "1 0" \
+        "$@"
+}
+
+gum_info() {
+    gum style --foreground "$FOAM" " $*"
+}
+
+gum_success() {
+    gum style --foreground "$FOAM" --bold " $*"
+}
+
+gum_error() {
+    gum style --foreground "$LOVE" --bold " $*"
+}
+
+gum_section() {
+    gum style --foreground "$GOLD" --bold "$*"
+}
+
+validate_project_name() {
+    local name="$1"
+    [[ "$name" =~ ^[a-z0-9-]+$ ]]
+}
+
+validate_class_name() {
+    local name="$1"
+    [[ "$name" =~ ^[A-Z][a-zA-Z0-9]*$ ]]
+}
+
+check_command() {
+    if ! command -v "$1" &> /dev/null; then
+        gum_error "Error: $1 is not installed"
+        [ -n "$2" ] && gum_info "Install with: $2"
+        exit 1
+    fi
+}
+
+trim() {
+    local value="$1"
+    value="${value#${value%%[![:space:]]*}}"
+    value="${value%${value##*[![:space:]]}}"
+    printf '%s' "$value"
+}
+
+detect_java_major_version() {
+    local raw_version=""
+    local major_version=""
+
+    raw_version=$(mvn -v 2>/dev/null | sed -n 's/^Java version: \([^,]*\).*/\1/p' | head -n 1)
+
+    if [ -z "$raw_version" ] && command -v javac &> /dev/null; then
+        raw_version=$(javac -version 2>&1 | sed -n 's/^javac \([^ ]*\).*/\1/p' | head -n 1)
+    fi
+
+    if [[ "$raw_version" == 1.* ]]; then
+        major_version=$(printf '%s' "$raw_version" | cut -d. -f2)
+    else
+        major_version=$(printf '%s' "$raw_version" | sed 's/[^0-9].*$//')
+    fi
+
+    if [[ "$major_version" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$major_version"
+        return 0
+    fi
+
+    return 1
+}
+
+set_maven_compiler_version() {
+    local pom_file="$1"
+    local java_version="$2"
+
+    sed -i "s/<maven\.compiler\.release>[0-9]*<\/maven\.compiler\.release>/<maven.compiler.release>$java_version<\/maven.compiler.release>/" "$pom_file"
+    sed -i "s/<maven\.compiler\.source>[0-9]*<\/maven\.compiler\.source>/<maven.compiler.source>$java_version<\/maven.compiler.source>/" "$pom_file"
+    sed -i "s/<maven\.compiler\.target>[0-9]*<\/maven\.compiler\.target>/<maven.compiler.target>$java_version<\/maven.compiler.target>/" "$pom_file"
+}
+
+pascal_case() {
+    local input="$1"
+    local output=""
+    local part=""
+
+    IFS='-' read -ra parts <<< "$input"
+    for part in "${parts[@]}"; do
+        output+="${part^}"
+    done
+
+    printf '%s' "$output"
+}
+
+select_database_entries() {
+    local database="$1"
+    local prompt="$2"
+    local header="$3"
+    local temp_db
+    local display_list
+    local selected
+
+    display_list=$(echo "$database" | grep -v "^#" | grep -v "^$" | awk -F'|' '{
+        split($1, parts, ":")
+        id = parts[1]
+        category = parts[2]
+        gsub(/^[ \t]+|[ \t]+$/, "", id)
+        gsub(/^[ \t]+|[ \t]+$/, "", category)
+        description = $2
+        gsub(/^[ \t]+|[ \t]+$/, "", description)
+        printf "[%s] %s|%s\n", category, description, id
+    }')
+
+    temp_db=$(mktemp)
+    echo "$database" > "$temp_db"
+
+    selected=$(echo "$display_list" | fzf \
+        --multi \
+        --height=60% \
+        --border=rounded \
+        --prompt="$prompt" \
+        --header="$header" \
+        --preview="bash -c 'id=\$(echo {} | cut -d\"|\" -f2); grep \"^\$id:\" $temp_db | cut -d\"|\" -f2- | xargs'" \
+        --preview-window=down:3:wrap \
+        --bind='ctrl-a:select-all,ctrl-d:deselect-all' \
+        --color='header:italic:underline' \
+    ) || true
+
+    rm -f "$temp_db"
+    printf '%s' "$selected"
+}
+
+has_selected_id() {
+    local id="$1"
+    local selected_ids="$2"
+    [[ " $selected_ids " == *" $id "* ]]
+}
+
+normalize_jakarta_version() {
+    case "$1" in
+        "Jakarta EE 11"*) printf '11' ;;
+        "Jakarta EE 10"*) printf '10' ;;
+        "Jakarta EE 9.1"*) printf '9.1' ;;
+        "Jakarta EE 9"*) printf '9' ;;
+        "Java EE 8"*) printf '8' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+normalize_jakarta_profile() {
+    case "$1" in
+        "Core"*) printf 'core' ;;
+        "Web"*) printf 'web' ;;
+        "Platform"*|"Full"*) printf 'full' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+normalize_jakarta_server() {
+    case "$1" in
+        "None"*) printf 'none' ;;
+        "Tomcat 11"*"server"*) printf 'tomcat11-local' ;;
+        "Tomcat 11"*"client"*) printf 'tomcat11-remote' ;;
+        "Tomcat 10.1"*"server"*) printf 'tomcat101-local' ;;
+        "Tomcat 10.1"*"client"*) printf 'tomcat101-remote' ;;
+        "Tomcat 10"*"server"*) printf 'tomcat10-local' ;;
+        "Tomcat 10"*"client"*) printf 'tomcat10-remote' ;;
+        "Tomcat 9"*"server"*) printf 'tomcat9-local' ;;
+        "Tomcat 9"*"client"*) printf 'tomcat9-remote' ;;
+        "GlassFish"*) printf 'glassfish' ;;
+        "Payara"*) printf 'payara' ;;
+        "WildFly"*) printf 'wildfly' ;;
+        "Open Liberty"*) printf 'open-liberty' ;;
+        "TomEE"*) printf 'tomee' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+jakarta_set_versions() {
+    EE_IMPORT_PACKAGE="jakarta"
+    EE_PLATFORM_GROUP="jakarta.platform"
+    EE_PLATFORM_ARTIFACT="jakarta.jakartaee-api"
+    EE_WEB_ARTIFACT="jakarta.jakartaee-web-api"
+    EE_CORE_ARTIFACT="jakarta.jakartaee-core-api"
+    SERVLET_GROUP="jakarta.servlet"
+    SERVLET_ARTIFACT="jakarta.servlet-api"
+    JSP_GROUP="jakarta.servlet.jsp"
+    JSP_ARTIFACT="jakarta.servlet.jsp-api"
+    JSTL_GROUP="jakarta.servlet.jsp.jstl"
+    JSTL_ARTIFACT="jakarta.servlet.jsp.jstl-api"
+    WEBSOCKET_GROUP="jakarta.websocket"
+    WEBSOCKET_ARTIFACT="jakarta.websocket-api"
+    JAXRS_GROUP="jakarta.ws.rs"
+    JAXRS_ARTIFACT="jakarta.ws.rs-api"
+    JSONP_GROUP="jakarta.json"
+    JSONP_ARTIFACT="jakarta.json-api"
+    JSONB_GROUP="jakarta.json.bind"
+    JSONB_ARTIFACT="jakarta.json.bind-api"
+    CDI_GROUP="jakarta.enterprise"
+    CDI_ARTIFACT="jakarta.enterprise.cdi-api"
+    VALIDATION_GROUP="jakarta.validation"
+    VALIDATION_ARTIFACT="jakarta.validation-api"
+    PERSISTENCE_GROUP="jakarta.persistence"
+    PERSISTENCE_ARTIFACT="jakarta.persistence-api"
+    TRANSACTION_GROUP="jakarta.transaction"
+    TRANSACTION_ARTIFACT="jakarta.transaction-api"
+    EJB_GROUP="jakarta.ejb"
+    EJB_ARTIFACT="jakarta.ejb-api"
+    JMS_GROUP="jakarta.jms"
+    JMS_ARTIFACT="jakarta.jms-api"
+    MAIL_GROUP="jakarta.mail"
+    MAIL_ARTIFACT="jakarta.mail-api"
+    SECURITY_GROUP="jakarta.security.enterprise"
+    SECURITY_ARTIFACT="jakarta.security.enterprise-api"
+    FACES_GROUP="jakarta.faces"
+    FACES_ARTIFACT="jakarta.faces-api"
+    BATCH_GROUP="jakarta.batch"
+    BATCH_ARTIFACT="jakarta.batch-api"
+    CONCURRENCY_GROUP="jakarta.enterprise.concurrent"
+    CONCURRENCY_ARTIFACT="jakarta.enterprise.concurrent-api"
+    CONNECTOR_GROUP="jakarta.resource"
+    CONNECTOR_ARTIFACT="jakarta.resource-api"
+    ANNOTATION_GROUP="jakarta.annotation"
+    ANNOTATION_ARTIFACT="jakarta.annotation-api"
+    EL_GROUP="jakarta.el"
+    EL_ARTIFACT="jakarta.el-api"
+    INTERCEPTOR_GROUP="jakarta.interceptor"
+    INTERCEPTOR_ARTIFACT="jakarta.interceptor-api"
+    TOMCAT_LOCAL_CONTAINER="tomcat11x"
+    TOMCAT_REMOTE_CONTAINER="tomcat11x"
+    TOMCAT_VERSION="11.0.13"
+    JERSEY_VERSION="4.0.0-M4"
+    WELD_VERSION="6.0.3.Final"
+    HIBERNATE_VALIDATOR_VERSION="9.0.1.Final"
+    HIBERNATE_VERSION="7.1.6.Final"
+    ECLIPSELINK_VERSION="5.0.0-B11"
+    MOJARRA_VERSION="4.1.2"
+    YASSON_VERSION="3.0.4"
+    PARSSON_VERSION="1.1.7"
+
+    case "$JAKARTA_VERSION" in
+        10)
+            EE_API_VERSION="10.0.0"
+            SERVLET_VERSION="6.0.0"
+            JSP_VERSION="3.1.1"
+            JSTL_VERSION="3.0.2"
+            WEBSOCKET_VERSION="2.1.1"
+            JAXRS_VERSION="3.1.0"
+            JSONP_VERSION="2.1.3"
+            JSONB_VERSION="3.0.1"
+            CDI_VERSION="4.0.1"
+            VALIDATION_VERSION="3.0.2"
+            PERSISTENCE_VERSION="3.1.0"
+            TRANSACTION_VERSION="2.0.1"
+            EJB_VERSION="4.0.1"
+            JMS_VERSION="3.1.0"
+            MAIL_VERSION="2.1.3"
+            SECURITY_VERSION="3.0.0"
+            FACES_VERSION="4.0.1"
+            BATCH_VERSION="2.1.1"
+            CONCURRENCY_VERSION="3.0.2"
+            CONNECTOR_VERSION="2.1.0"
+            ANNOTATION_VERSION="2.1.1"
+            EL_VERSION="5.0.1"
+            INTERCEPTOR_VERSION="2.1.0"
+            TOMCAT_LOCAL_CONTAINER="tomcat10x"
+            TOMCAT_REMOTE_CONTAINER="tomcat10x"
+            TOMCAT_VERSION="10.1.48"
+            JERSEY_VERSION="3.1.11"
+            WELD_VERSION="5.1.6.Final"
+            HIBERNATE_VALIDATOR_VERSION="8.0.3.Final"
+            HIBERNATE_VERSION="6.6.33.Final"
+            ECLIPSELINK_VERSION="4.0.8"
+            MOJARRA_VERSION="4.0.11"
+            ;;
+        9.1|9)
+            EE_API_VERSION="$JAKARTA_VERSION.0"
+            SERVLET_VERSION="5.0.0"
+            JSP_VERSION="3.0.0"
+            JSTL_VERSION="2.0.0"
+            WEBSOCKET_VERSION="2.0.0"
+            JAXRS_VERSION="3.0.0"
+            JSONP_VERSION="2.0.1"
+            JSONB_VERSION="2.0.0"
+            CDI_VERSION="3.0.1"
+            VALIDATION_VERSION="3.0.2"
+            PERSISTENCE_VERSION="3.0.0"
+            TRANSACTION_VERSION="2.0.1"
+            EJB_VERSION="4.0.1"
+            JMS_VERSION="3.0.0"
+            MAIL_VERSION="2.0.1"
+            SECURITY_VERSION="2.0.0"
+            FACES_VERSION="3.0.0"
+            BATCH_VERSION="2.0.0"
+            CONCURRENCY_VERSION="2.0.0"
+            CONNECTOR_VERSION="2.0.0"
+            ANNOTATION_VERSION="2.0.0"
+            EL_VERSION="4.0.0"
+            INTERCEPTOR_VERSION="2.0.0"
+            TOMCAT_LOCAL_CONTAINER="tomcat10x"
+            TOMCAT_REMOTE_CONTAINER="tomcat10x"
+            TOMCAT_VERSION="10.1.48"
+            JERSEY_VERSION="3.0.16"
+            WELD_VERSION="4.0.3.Final"
+            HIBERNATE_VALIDATOR_VERSION="8.0.3.Final"
+            HIBERNATE_VERSION="6.6.33.Final"
+            ECLIPSELINK_VERSION="4.0.8"
+            MOJARRA_VERSION="3.0.7"
+            ;;
+        8)
+            EE_IMPORT_PACKAGE="javax"
+            EE_PLATFORM_GROUP="javax"
+            EE_PLATFORM_ARTIFACT="javaee-api"
+            EE_WEB_ARTIFACT="javaee-web-api"
+            EE_CORE_ARTIFACT="javaee-api"
+            EE_API_VERSION="8.0.1"
+            SERVLET_GROUP="javax.servlet"
+            SERVLET_ARTIFACT="javax.servlet-api"
+            SERVLET_VERSION="4.0.1"
+            JSP_GROUP="javax.servlet.jsp"
+            JSP_ARTIFACT="javax.servlet.jsp-api"
+            JSP_VERSION="2.3.3"
+            JSTL_GROUP="javax.servlet"
+            JSTL_ARTIFACT="jstl"
+            JSTL_VERSION="1.2"
+            WEBSOCKET_GROUP="javax.websocket"
+            WEBSOCKET_ARTIFACT="javax.websocket-api"
+            WEBSOCKET_VERSION="1.1"
+            JAXRS_GROUP="javax.ws.rs"
+            JAXRS_ARTIFACT="javax.ws.rs-api"
+            JAXRS_VERSION="2.1.1"
+            JSONP_GROUP="javax.json"
+            JSONP_ARTIFACT="javax.json-api"
+            JSONP_VERSION="1.1.4"
+            JSONB_GROUP="javax.json.bind"
+            JSONB_ARTIFACT="javax.json.bind-api"
+            JSONB_VERSION="1.0"
+            CDI_GROUP="javax.enterprise"
+            CDI_ARTIFACT="cdi-api"
+            CDI_VERSION="2.0.SP1"
+            VALIDATION_GROUP="javax.validation"
+            VALIDATION_ARTIFACT="validation-api"
+            VALIDATION_VERSION="2.0.1.Final"
+            PERSISTENCE_GROUP="javax.persistence"
+            PERSISTENCE_ARTIFACT="javax.persistence-api"
+            PERSISTENCE_VERSION="2.2"
+            TRANSACTION_GROUP="javax.transaction"
+            TRANSACTION_ARTIFACT="javax.transaction-api"
+            TRANSACTION_VERSION="1.3"
+            EJB_GROUP="javax.ejb"
+            EJB_ARTIFACT="javax.ejb-api"
+            EJB_VERSION="3.2.2"
+            JMS_GROUP="javax.jms"
+            JMS_ARTIFACT="javax.jms-api"
+            JMS_VERSION="2.0.1"
+            MAIL_GROUP="javax.mail"
+            MAIL_ARTIFACT="javax.mail-api"
+            MAIL_VERSION="1.6.2"
+            SECURITY_GROUP="javax.security.enterprise"
+            SECURITY_ARTIFACT="javax.security.enterprise-api"
+            SECURITY_VERSION="1.0"
+            FACES_GROUP="javax.faces"
+            FACES_ARTIFACT="javax.faces-api"
+            FACES_VERSION="2.3"
+            BATCH_GROUP="javax.batch"
+            BATCH_ARTIFACT="javax.batch-api"
+            BATCH_VERSION="1.0.1"
+            CONCURRENCY_GROUP="javax.enterprise.concurrent"
+            CONCURRENCY_ARTIFACT="javax.enterprise.concurrent-api"
+            CONCURRENCY_VERSION="1.0"
+            CONNECTOR_GROUP="javax.resource"
+            CONNECTOR_ARTIFACT="javax.resource-api"
+            CONNECTOR_VERSION="1.7.1"
+            ANNOTATION_GROUP="javax.annotation"
+            ANNOTATION_ARTIFACT="javax.annotation-api"
+            ANNOTATION_VERSION="1.3.2"
+            EL_GROUP="javax.el"
+            EL_ARTIFACT="javax.el-api"
+            EL_VERSION="3.0.0"
+            INTERCEPTOR_GROUP="javax.interceptor"
+            INTERCEPTOR_ARTIFACT="javax.interceptor-api"
+            INTERCEPTOR_VERSION="1.2.2"
+            TOMCAT_LOCAL_CONTAINER="tomcat9x"
+            TOMCAT_REMOTE_CONTAINER="tomcat9x"
+            TOMCAT_VERSION="9.0.111"
+            JERSEY_VERSION="2.47"
+            WELD_VERSION="3.1.9.Final"
+            HIBERNATE_VALIDATOR_VERSION="6.2.5.Final"
+            HIBERNATE_VERSION="5.6.15.Final"
+            ECLIPSELINK_VERSION="2.7.16"
+            MOJARRA_VERSION="2.3.23"
+            YASSON_VERSION="1.0.11"
+            PARSSON_VERSION="1.1.7"
+            ;;
+        *)
+            EE_API_VERSION="11.0.0"
+            SERVLET_VERSION="6.1.0"
+            JSP_VERSION="4.0.0"
+            JSTL_VERSION="3.0.2"
+            WEBSOCKET_VERSION="2.2.0"
+            JAXRS_VERSION="4.0.0"
+            JSONP_VERSION="2.1.3"
+            JSONB_VERSION="3.0.1"
+            CDI_VERSION="4.1.0"
+            VALIDATION_VERSION="3.1.1"
+            PERSISTENCE_VERSION="3.2.0"
+            TRANSACTION_VERSION="2.0.1"
+            EJB_VERSION="4.0.1"
+            JMS_VERSION="3.1.0"
+            MAIL_VERSION="2.1.3"
+            SECURITY_VERSION="4.0.0"
+            FACES_VERSION="4.1.0"
+            BATCH_VERSION="2.1.1"
+            CONCURRENCY_VERSION="3.1.1"
+            CONNECTOR_VERSION="2.1.0"
+            ANNOTATION_VERSION="3.0.0"
+            EL_VERSION="6.0.1"
+            INTERCEPTOR_VERSION="2.2.0"
+            ;;
+    esac
+}
+
+jakarta_add_dependency() {
+    local file="$1"
+    local group_id_dep="$2"
+    local artifact_id="$3"
+    local version="$4"
+    local scope="${5:-compile}"
+    local key="$group_id_dep:$artifact_id"
+
+    if [[ " $JAKARTA_DEP_KEYS " == *" $key "* ]]; then
+        return
+    fi
+
+    JAKARTA_DEP_KEYS="$JAKARTA_DEP_KEYS $key"
+    {
+        echo "        <dependency>"
+        echo "            <groupId>$group_id_dep</groupId>"
+        echo "            <artifactId>$artifact_id</artifactId>"
+        echo "            <version>$version</version>"
+        if [ "$scope" != "compile" ]; then
+            echo "            <scope>$scope</scope>"
+        fi
+        echo "        </dependency>"
+    } >> "$file"
+}
+
+maven_insert_dependencies() {
+    local pom_file="$1"
+    local deps_file="$2"
+    local temp_output
+
+    temp_output=$(mktemp)
+
+    if awk -v deps_file="$deps_file" '
+        function print_deps() {
+            while ((getline dep < deps_file) > 0) {
+                print dep
+            }
+            close(deps_file)
+        }
+
+        /<dependencyManagement>/ {
+            in_dependency_management = 1
+        }
+
+        /^[[:space:]]*<\/dependencies>[[:space:]]*$/ && !in_dependency_management && !inserted {
+            print_deps()
+            inserted = 1
+        }
+
+        /^[[:space:]]*<\/project>[[:space:]]*$/ && !inserted {
+            print "  <dependencies>"
+            print_deps()
+            print "  </dependencies>"
+            inserted = 1
+        }
+
+        {
+            print
+        }
+
+        /<\/dependencyManagement>/ {
+            in_dependency_management = 0
+        }
+
+        END {
+            if (!inserted) {
+                exit 1
+            }
+        }
+    ' "$pom_file" > "$temp_output"; then
+        mv "$temp_output" "$pom_file"
+        return 0
+    fi
+
+    rm -f "$temp_output"
+    return 1
+}
+
+maven_add_java_sql_module_requirement() {
+    local module_file
+    local temp_module
+
+    module_file=$(find src/main/java -name "module-info.java" -type f | head -1)
+
+    if [ -z "$module_file" ] || grep -q 'requires[[:space:]]\+java\.sql;' "$module_file"; then
+        return 0
+    fi
+
+    temp_module=$(mktemp)
+
+    if awk '
+        !inserted && /^[[:space:]]*}[[:space:]]*$/ {
+            print "    requires java.sql;"
+            inserted = 1
+        }
+
+        {
+            print
+        }
+
+        END {
+            if (!inserted) {
+                exit 1
+            }
+        }
+    ' "$module_file" > "$temp_module"; then
+        mv "$temp_module" "$module_file"
+        gum_success "Added java.sql module requirement"
+        return 0
+    fi
+
+    rm -f "$temp_module"
+    gum_error "Failed to update module-info.java for JDBC"
+    return 1
+}
+
+maven_select_and_add_dependencies() {
+    local display_list
+    local temp_db
+    local selected
+    local temp_deps
+    local selected_database=0
+
+    echo ""
+    gum_section " Dependency Selection"
+    echo ""
+
+    display_list=$(echo "$MAVEN_DEPENDENCY_DATABASE" | grep -v "^#" | grep -v "^$" | awk -F'|' '{
+        split($1, parts, ":")
+        category = parts[5]
+        gsub(/^[ \t]+|[ \t]+$/, "", category)
+        description = $2
+        gsub(/^[ \t]+|[ \t]+$/, "", description)
+        printf "[%s] %s\n", category, description
+    }')
+
+    temp_db=$(mktemp)
+    echo "$MAVEN_DEPENDENCY_DATABASE" > "$temp_db"
+
+    selected=$(echo "$display_list" | fzf \
+        --multi \
+        --height=60% \
+        --border=rounded \
+        --prompt=" Select dependencies (TAB=multi-select, ENTER=confirm, ESC=skip): " \
+        --header="Categories: TESTING, LOGGING, JSON, UTILITIES, HTTP, DATABASE, ORM, WEB, CLI, etc." \
+        --preview="bash -c 'desc=\$(echo {} | sed \"s/^\\\[.*\\\] //\"); grep \"| \$desc\$\" $temp_db | cut -d\"|\" -f1 | xargs'" \
+        --preview-window=down:3:wrap \
+        --bind='ctrl-a:select-all,ctrl-d:deselect-all' \
+        --color='header:italic:underline' \
+    ) || true
+
+    rm -f "$temp_db"
+
+    if [ -z "$selected" ]; then
+        echo ""
+        gum_info "No additional dependencies selected"
+        return 0
+    fi
+
+    mapfile -t selected_deps <<< "$selected"
+    echo ""
+    gum_info "Adding ${#selected_deps[@]} dependencies..."
+
+    temp_deps=$(mktemp)
+
+    for display_line in "${selected_deps[@]}"; do
+        desc=$(echo "$display_line" | sed 's/^\[.*\] //')
+        original_line=$(echo "$MAVEN_DEPENDENCY_DATABASE" | grep "| $desc$")
+
+        if [ -z "$original_line" ]; then
+            gum_error "Warning: Could not find dependency for: $display_line"
+            continue
+        fi
+
+        dep_info=$(echo "$original_line" | cut -d'|' -f1 | xargs)
+        group_id_dep=$(echo "$dep_info" | cut -d: -f1)
+        artifact_id=$(echo "$dep_info" | cut -d: -f2)
+        version=$(echo "$dep_info" | cut -d: -f3)
+        scope=$(echo "$dep_info" | cut -d: -f4)
+        category=$(echo "$dep_info" | cut -d: -f5)
+
+        if [ "$category" = "DATABASE" ]; then
+            selected_database=1
+        fi
+
+        echo "    <dependency>" >> "$temp_deps"
+        echo "      <groupId>$group_id_dep</groupId>" >> "$temp_deps"
+        echo "      <artifactId>$artifact_id</artifactId>" >> "$temp_deps"
+        echo "      <version>$version</version>" >> "$temp_deps"
+
+        if [ "$scope" != "compile" ]; then
+            echo "      <scope>$scope</scope>" >> "$temp_deps"
+        fi
+
+        echo "    </dependency>" >> "$temp_deps"
+    done
+
+    if maven_insert_dependencies pom.xml "$temp_deps"; then
+        gum_success "Dependencies added successfully"
+    else
+        gum_error "Failed to add dependencies to pom.xml"
+        rm -f "$temp_deps"
+        exit 1
+    fi
+
+    rm -f "$temp_deps"
+
+    if [ "$selected_database" -eq 1 ]; then
+        maven_add_java_sql_module_requirement || exit 1
+    fi
+
+    if echo "$selected" | grep -q "\[UTILITIES\] Lombok"; then
+        gum_info "Configuring Lombok annotation processor..."
+        sed -i '/<artifactId>maven-compiler-plugin<\/artifactId>/a\
+          <configuration>\
+            <annotationProcessorPaths>\
+              <path>\
+                <groupId>org.projectlombok</groupId>\
+                <artifactId>lombok</artifactId>\
+                <version>1.18.36</version>\
+              </path>\
+            </annotationProcessorPaths>\
+          </configuration>' pom.xml
+    fi
+}
+
+jakarta_add_feature_dependency() {
+    local feature="$1"
+    local file="$2"
+
+    case "$feature" in
+        platform-api) jakarta_add_dependency "$file" "$EE_PLATFORM_GROUP" "$EE_PLATFORM_ARTIFACT" "$EE_API_VERSION" provided ;;
+        web-profile) jakarta_add_dependency "$file" "$EE_PLATFORM_GROUP" "$EE_WEB_ARTIFACT" "$EE_API_VERSION" provided ;;
+        core-profile) jakarta_add_dependency "$file" "$EE_PLATFORM_GROUP" "$EE_CORE_ARTIFACT" "$EE_API_VERSION" provided ;;
+        servlet) jakarta_add_dependency "$file" "$SERVLET_GROUP" "$SERVLET_ARTIFACT" "$SERVLET_VERSION" provided ;;
+        jsp) jakarta_add_dependency "$file" "$JSP_GROUP" "$JSP_ARTIFACT" "$JSP_VERSION" provided ;;
+        jstl) jakarta_add_dependency "$file" "$JSTL_GROUP" "$JSTL_ARTIFACT" "$JSTL_VERSION" ;;
+        expression-language) jakarta_add_dependency "$file" "$EL_GROUP" "$EL_ARTIFACT" "$EL_VERSION" provided ;;
+        websocket) jakarta_add_dependency "$file" "$WEBSOCKET_GROUP" "$WEBSOCKET_ARTIFACT" "$WEBSOCKET_VERSION" provided ;;
+        jax-rs) jakarta_add_dependency "$file" "$JAXRS_GROUP" "$JAXRS_ARTIFACT" "$JAXRS_VERSION" provided ;;
+        json-p) jakarta_add_dependency "$file" "$JSONP_GROUP" "$JSONP_ARTIFACT" "$JSONP_VERSION" provided ;;
+        json-b) jakarta_add_dependency "$file" "$JSONB_GROUP" "$JSONB_ARTIFACT" "$JSONB_VERSION" provided ;;
+        cdi) jakarta_add_dependency "$file" "$CDI_GROUP" "$CDI_ARTIFACT" "$CDI_VERSION" provided ;;
+        bean-validation) jakarta_add_dependency "$file" "$VALIDATION_GROUP" "$VALIDATION_ARTIFACT" "$VALIDATION_VERSION" provided ;;
+        jpa) jakarta_add_dependency "$file" "$PERSISTENCE_GROUP" "$PERSISTENCE_ARTIFACT" "$PERSISTENCE_VERSION" provided ;;
+        jta) jakarta_add_dependency "$file" "$TRANSACTION_GROUP" "$TRANSACTION_ARTIFACT" "$TRANSACTION_VERSION" provided ;;
+        ejb) jakarta_add_dependency "$file" "$EJB_GROUP" "$EJB_ARTIFACT" "$EJB_VERSION" provided ;;
+        jms) jakarta_add_dependency "$file" "$JMS_GROUP" "$JMS_ARTIFACT" "$JMS_VERSION" provided ;;
+        mail) jakarta_add_dependency "$file" "$MAIL_GROUP" "$MAIL_ARTIFACT" "$MAIL_VERSION" provided ;;
+        security) jakarta_add_dependency "$file" "$SECURITY_GROUP" "$SECURITY_ARTIFACT" "$SECURITY_VERSION" provided ;;
+        faces) jakarta_add_dependency "$file" "$FACES_GROUP" "$FACES_ARTIFACT" "$FACES_VERSION" provided ;;
+        batch) jakarta_add_dependency "$file" "$BATCH_GROUP" "$BATCH_ARTIFACT" "$BATCH_VERSION" provided ;;
+        concurrency) jakarta_add_dependency "$file" "$CONCURRENCY_GROUP" "$CONCURRENCY_ARTIFACT" "$CONCURRENCY_VERSION" provided ;;
+        connectors) jakarta_add_dependency "$file" "$CONNECTOR_GROUP" "$CONNECTOR_ARTIFACT" "$CONNECTOR_VERSION" provided ;;
+        annotations) jakarta_add_dependency "$file" "$ANNOTATION_GROUP" "$ANNOTATION_ARTIFACT" "$ANNOTATION_VERSION" provided ;;
+        interceptors) jakarta_add_dependency "$file" "$INTERCEPTOR_GROUP" "$INTERCEPTOR_ARTIFACT" "$INTERCEPTOR_VERSION" provided ;;
+        jersey-server) jakarta_add_dependency "$file" org.glassfish.jersey.containers jersey-container-servlet "$JERSEY_VERSION" ;;
+        jersey-client) jakarta_add_dependency "$file" org.glassfish.jersey.core jersey-client "$JERSEY_VERSION" ;;
+        jersey-json) jakarta_add_dependency "$file" org.glassfish.jersey.media jersey-media-json-jackson "$JERSEY_VERSION" ;;
+        jersey-hk2) jakarta_add_dependency "$file" org.glassfish.jersey.inject jersey-hk2 "$JERSEY_VERSION" ;;
+        jersey-cdi) jakarta_add_dependency "$file" org.glassfish.jersey.inject jersey-cdi2-se "$JERSEY_VERSION" ;;
+        weld-se) jakarta_add_dependency "$file" org.jboss.weld.se weld-se-core "$WELD_VERSION" ;;
+        hibernate-validator) jakarta_add_dependency "$file" org.hibernate.validator hibernate-validator "$HIBERNATE_VALIDATOR_VERSION" ;;
+        hibernate-orm) jakarta_add_dependency "$file" org.hibernate.orm hibernate-core "$HIBERNATE_VERSION" ;;
+        eclipselink) jakarta_add_dependency "$file" org.eclipse.persistence eclipselink "$ECLIPSELINK_VERSION" ;;
+        mojarra) jakarta_add_dependency "$file" org.glassfish jakarta.faces "$MOJARRA_VERSION" ;;
+        yasson) jakarta_add_dependency "$file" org.eclipse yasson "$YASSON_VERSION" ;;
+        parsson) jakarta_add_dependency "$file" org.eclipse.parsson parsson "$PARSSON_VERSION" ;;
+        postgresql) jakarta_add_dependency "$file" org.postgresql postgresql 42.7.8 ;;
+        mysql) jakarta_add_dependency "$file" com.mysql mysql-connector-j 9.5.0 ;;
+        h2) jakarta_add_dependency "$file" com.h2database h2 2.4.240 ;;
+        testcontainers) jakarta_add_dependency "$file" org.testcontainers testcontainers 1.21.3 test ;;
+        mockito) jakarta_add_dependency "$file" org.mockito mockito-core 5.20.0 test ;;
+        assertj) jakarta_add_dependency "$file" org.assertj assertj-core 3.27.6 test ;;
+        lombok) jakarta_add_dependency "$file" org.projectlombok lombok 1.18.42 provided ;;
+    esac
+}
+
+validate_jakarta_selection() {
+    local profile_count=0
+
+    if has_selected_id "core-profile" "$JAKARTA_SELECTED_FEATURES"; then
+        JAKARTA_PROFILE="core"
+        profile_count=$((profile_count + 1))
+    fi
+
+    if has_selected_id "web-profile" "$JAKARTA_SELECTED_FEATURES"; then
+        JAKARTA_PROFILE="web"
+        profile_count=$((profile_count + 1))
+    fi
+
+    if has_selected_id "platform-api" "$JAKARTA_SELECTED_FEATURES"; then
+        JAKARTA_PROFILE="full"
+        profile_count=$((profile_count + 1))
+    fi
+
+    if [ "$profile_count" -gt 1 ]; then
+        gum_error "Select only one Jakarta EE profile from the feature list."
+        exit 1
+    fi
+
+    if [ "$profile_count" -eq 0 ]; then
+        JAKARTA_PROFILE="custom"
+    fi
+
+    if [ "$JAKARTA_PROFILE" = "core" ] && { [ "$JAKARTA_VERSION" = "8" ] || [ "$JAKARTA_VERSION" = "9" ] || [ "$JAKARTA_VERSION" = "9.1" ]; }; then
+        gum_error "Core Profile requires Jakarta EE 10 or later."
+        exit 1
+    fi
+
+    if [ "$JAVA_VERSION" = "8" ] && { [ "$JAKARTA_VERSION" = "10" ] || [ "$JAKARTA_VERSION" = "11" ]; }; then
+        gum_error "Java 8 is not compatible with Jakarta EE 10 or 11."
+        exit 1
+    fi
+
+    if [ "$JAVA_VERSION" = "11" ] && [ "$JAKARTA_VERSION" = "11" ]; then
+        gum_error "Jakarta EE 11 requires Java 17 or 21."
+        exit 1
+    fi
+
+    case "$JAKARTA_SERVER" in
+        tomcat11-*)
+            if [ "$JAKARTA_VERSION" != "11" ]; then
+                gum_error "Tomcat 11 is for Jakarta EE 11."
+                exit 1
+            fi
+            ;;
+        tomcat101-*)
+            if [ "$JAKARTA_VERSION" != "10" ]; then
+                gum_error "Tomcat 10.1 is for Jakarta EE 10."
+                exit 1
+            fi
+            ;;
+        tomcat10-*)
+            if [ "$JAKARTA_VERSION" != "9.1" ] && [ "$JAKARTA_VERSION" != "9" ]; then
+                gum_error "Tomcat 10 is for Jakarta EE 9/9.1."
+                exit 1
+            fi
+            ;;
+        tomcat9-*)
+            if [ "$JAKARTA_VERSION" != "8" ]; then
+                gum_error "Tomcat 9 uses Java EE 8 javax APIs."
+                exit 1
+            fi
+            ;;
+        tomee)
+            if { [ "$JAKARTA_PROFILE" != "web" ] && [ "$JAKARTA_PROFILE" != "custom" ]; } || { [ "$JAKARTA_VERSION" != "8" ] && [ "$JAKARTA_VERSION" != "9.1" ]; }; then
+                gum_error "TomEE supports Web Profile/custom web specs for Java EE 8 or Jakarta EE 9.1 in this generator."
+                exit 1
+            fi
+            ;;
+    esac
+}
+
+# ============================================================================
+# Maven Dependency Database
+# ============================================================================
+
+MAVEN_DEPENDENCY_DATABASE=$(cat << 'EOF'
+# TESTING
+org.mockito:mockito-core:5.14.2:test:TESTING | Mockito - Mocking framework for unit tests
+org.mockito:mockito-junit-jupiter:5.14.2:test:TESTING | Mockito JUnit 5 integration
+org.assertj:assertj-core:3.26.3:test:TESTING | AssertJ - Fluent assertions for tests
+org.hamcrest:hamcrest:3.0:test:TESTING | Hamcrest - Matcher library for tests
+org.testcontainers:testcontainers:1.20.4:test:TESTING | Testcontainers - Docker containers for integration tests
+# LOGGING
+ch.qos.logback:logback-classic:1.5.12:compile:LOGGING | Logback - Logging implementation (includes SLF4J)
+org.slf4j:slf4j-api:2.0.16:compile:LOGGING | SLF4J - Logging API (use with Logback)
+org.apache.logging.log4j:log4j-core:2.24.3:compile:LOGGING | Log4j 2 - Alternative logging implementation
+org.apache.logging.log4j:log4j-slf4j2-impl:2.24.3:compile:LOGGING | Log4j 2 SLF4J binding
+# JSON
+com.google.code.gson:gson:2.11.0:compile:JSON | Gson - Google JSON library (simple, lightweight)
+com.fasterxml.jackson.core:jackson-databind:2.18.2:compile:JSON | Jackson - JSON processor (feature-rich, fast)
+com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.18.2:compile:JSON | Jackson Java 8 date/time support
+org.json:json:20240303:compile:JSON | JSON-Java - Reference implementation
+# UTILITIES
+org.projectlombok:lombok:1.18.36:provided:UTILITIES | Lombok - Reduce boilerplate (getters/setters/constructors)
+org.apache.commons:commons-lang3:3.17.0:compile:UTILITIES | Apache Commons Lang3 - String/Array/Object utilities
+org.apache.commons:commons-collections4:4.5.0-M2:compile:UTILITIES | Commons Collections - Enhanced collections
+org.apache.commons:commons-text:1.12.0:compile:UTILITIES | Apache Commons Text - String algorithms
+com.google.guava:guava:33.3.1-jre:compile:UTILITIES | Guava - Google core libraries (collections/caching/strings)
+org.apache.commons:commons-io:1.3.2:compile:UTILITIES | Apache Commons IO - File/Stream utilities
+# HTTP
+com.squareup.okhttp3:okhttp:4.12.0:compile:HTTP | OkHttp - Modern HTTP client (Square)
+org.apache.httpcomponents.client5:httpclient5:5.4.1:compile:HTTP | Apache HttpClient 5 - HTTP client
+org.apache.httpcomponents.core5:httpcore5:5.3.1:compile:HTTP | Apache HttpCore 5 - HTTP protocol support
+# DATABASE
+com.h2database:h2:2.3.232:compile:DATABASE | H2 - Embedded database (for testing/development)
+org.postgresql:postgresql:42.7.4:compile:DATABASE | PostgreSQL JDBC driver
+com.mysql:mysql-connector-j:9.1.0:compile:DATABASE | MySQL JDBC driver
+org.xerial:sqlite-jdbc:3.47.1.0:compile:DATABASE | SQLite JDBC driver
+com.zaxxer:HikariCP:6.2.1:compile:DATABASE | HikariCP - High-performance JDBC connection pool
+# ORM
+org.hibernate.orm:hibernate-core:6.6.4.Final:compile:ORM | Hibernate - ORM framework
+jakarta.persistence:jakarta.persistence-api:3.2.0:compile:ORM | JPA API
+org.springframework.data:spring-data-jpa:3.4.1:compile:ORM | Spring Data JPA
+# VALIDATION
+jakarta.validation:jakarta.validation-api:3.1.0:compile:VALIDATION | Jakarta Bean Validation API
+org.hibernate.validator:hibernate-validator:8.0.2.Final:compile:VALIDATION | Hibernate Validator implementation
+# WEB
+com.sparkjava:spark-core:2.9.4:compile:WEB | Spark - Micro web framework
+io.javalin:javalin:6.3.0:compile:WEB | Javalin - Simple web framework
+# CLI
+info.picocli:picocli:4.7.6:compile:CLI | Picocli - CLI framework
+commons-cli:commons-cli:1.9.0:compile:CLI | Apache Commons CLI
+org.jline:jline:3.27.1:compile:CLI | JLine - Console input handling
+# EMAIL
+com.sun.mail:jakarta.mail:2.0.1:compile:EMAIL | Jakarta Mail - Email sending/receiving
+org.simplejavamail:simple-java-mail:8.12.3:compile:EMAIL | Simple Java Mail - Email wrapper
+# CRYPTO
+org.bouncycastle:bcprov-jdk18on:1.79:compile:CRYPTO | Bouncy Castle - Cryptography provider
+commons-codec:commons-codec:1.17.1:compile:CRYPTO | Apache Commons Codec - Encoders/Decoders
+# DATA_FORMATS
+com.opencsv:opencsv:5.9:compile:DATA_FORMATS | OpenCSV - CSV parser
+org.apache.poi:poi:5.3.0:compile:DATA_FORMATS | Apache POI - Microsoft Office formats
+org.apache.poi:poi-ooxml:5.3.0:compile:DATA_FORMATS | Apache POI - OOXML formats (xlsx, docx)
+com.fasterxml.jackson.dataformat:jackson-dataformat-xml:2.18.2:compile:DATA_FORMATS | Jackson XML processor
+# SCHEDULING
+org.quartz-scheduler:quartz:2.5.0:compile:SCHEDULING | Quartz - Job scheduling library
+# CACHING
+com.github.ben-manes.caffeine:caffeine:3.1.8:compile:CACHING | Caffeine - High-performance caching library
+org.ehcache:ehcache:3.10.8:compile:CACHING | Ehcache - Distributed cache
+# REACTIVE
+io.reactivex.rxjava3:rxjava:3.1.10:compile:REACTIVE | RxJava 3 - Reactive Extensions for JVM
+io.projectreactor:reactor-core:3.7.1:compile:REACTIVE | Project Reactor - Reactive library
+# MISC
+io.vavr:vavr:0.10.4:compile:MISC | Vavr - Functional programming library
+com.esotericsoftware:kryo:5.6.2:compile:MISC | Kryo - Fast serialization library
+com.google.zxing:core:3.5.3:compile:MISC | ZXing - Barcode/QR code processing
+com.itextpdf:itext7-core:8.0.5:compile:MISC | iText 7 - PDF generation library
+org.apache.pdfbox:pdfbox:3.0.3:compile:MISC | Apache PDFBox - PDF manipulation
+joda-time:joda-time:2.13.0:compile:MISC | Joda-Time - Date/time library
+EOF
+)
+
+# ============================================================================
+# Spring Boot Dependency Database
+# ============================================================================
+
+SPRING_DEPENDENCY_DATABASE=$(cat << 'EOF'
+# WEB
+web:WEB | Spring Web - RESTful applications with Spring MVC and Tomcat
+webflux:WEB | Spring Reactive Web - Reactive applications with WebFlux and Netty
+websocket:WEB | WebSocket - WebSocket applications with SockJS and STOMP
+hateoas:WEB | Spring HATEOAS - Hypermedia-based RESTful services
+graphql:WEB | GraphQL - Build GraphQL applications with Spring
+htmx:WEB | HTMX - Build modern user interfaces with htmx
+spring-restclient:WEB | REST Client - Spring Boot RestClient and RestTemplate integration
+spring-webclient:WEB | WebClient - Reactive HTTP client with WebClient
+# DATABASE_SQL
+data-jpa:DATABASE_SQL | Spring Data JPA - Persist data in SQL stores with JPA and Hibernate
+data-jdbc:DATABASE_SQL | Spring Data JDBC - Persist data with JDBC using Spring Data
+flyway:DATABASE_SQL | Flyway Migration - Version control for your database schema
+liquibase:DATABASE_SQL | Liquibase Migration - Database change management and migration
+mybatis:DATABASE_SQL | MyBatis - Persistence framework with custom SQL support
+jooq:DATABASE_SQL | jOOQ - Type-safe SQL queries with code generation
+data-r2dbc:DATABASE_SQL | R2DBC - Reactive relational database connectivity
+# DATABASE_NOSQL
+data-mongodb:DATABASE_NOSQL | Spring Data MongoDB - Store data in MongoDB document database
+data-mongodb-reactive:DATABASE_NOSQL | Reactive MongoDB - Reactive Spring Data for MongoDB
+data-redis:DATABASE_NOSQL | Spring Data Redis - Redis key-value data store
+data-redis-reactive:DATABASE_NOSQL | Reactive Redis - Reactive access to Redis
+data-elasticsearch:DATABASE_NOSQL | Spring Data Elasticsearch - Full-text search and analytics
+data-cassandra:DATABASE_NOSQL | Spring Data Cassandra - Distributed NoSQL database
+data-cassandra-reactive:DATABASE_NOSQL | Reactive Cassandra - Reactive Spring Data for Cassandra
+data-neo4j:DATABASE_NOSQL | Neo4j - Graph database with Spring Data Neo4j
+data-couchbase:DATABASE_NOSQL | Couchbase - NoSQL document database
+# DRIVERS
+h2:DRIVERS | H2 Database - In-memory SQL database (perfect for dev/testing)
+postgresql:DRIVERS | PostgreSQL Driver - PostgreSQL JDBC and R2DBC driver
+mysql:DRIVERS | MySQL Driver - MySQL JDBC driver
+mariadb:DRIVERS | MariaDB Driver - MariaDB JDBC and R2DBC driver
+oracle:DRIVERS | Oracle Driver - Oracle database JDBC driver
+sqlserver:DRIVERS | SQL Server Driver - Microsoft SQL Server JDBC and R2DBC driver
+db2:DRIVERS | DB2 Driver - IBM DB2 JDBC driver
+# SECURITY
+security:SECURITY | Spring Security - Authentication and authorization
+oauth2-client:SECURITY | OAuth2 Client - OAuth2/OpenID Connect client support
+oauth2-resource-server:SECURITY | OAuth2 Resource Server - Spring Security OAuth2 resource server
+oauth2-authorization-server:SECURITY | OAuth2 Authorization Server - Spring Authorization Server
+spring-security-webauthn:SECURITY | WebAuthn - WebAuthn support in Spring Security
+ldap:SECURITY | LDAP - LDAP authentication and directory services
+# VALIDATION
+validation:VALIDATION | Validation - Bean validation with Hibernate Validator
+# MESSAGING
+kafka:MESSAGING | Apache Kafka - Kafka messaging support
+kafka-streams:MESSAGING | Kafka Streams - Stream processing with Apache Kafka
+amqp:MESSAGING | RabbitMQ - AMQP messaging with RabbitMQ
+amqp-streams:MESSAGING | RabbitMQ Streams - Stream processing with RabbitMQ
+pulsar:MESSAGING | Apache Pulsar - Messaging with Apache Pulsar
+pulsar-reactive:MESSAGING | Reactive Pulsar - Reactive messaging with Apache Pulsar
+artemis:MESSAGING | Artemis - Spring JMS with Apache ActiveMQ Artemis
+activemq:MESSAGING | ActiveMQ - Spring JMS with Apache ActiveMQ Classic
+rsocket:MESSAGING | RSocket - RSocket messaging with Spring Messaging and Netty
+# MONITORING
+actuator:MONITORING | Spring Boot Actuator - Production-ready monitoring and management
+prometheus:MONITORING | Prometheus - Expose metrics in Prometheus format
+distributed-tracing:MONITORING | Distributed Tracing - Span and trace IDs in logs
+datadog:MONITORING | Datadog - Publish Micrometer metrics to Datadog
+dynatrace:MONITORING | Dynatrace - Publish metrics to Dynatrace
+new-relic:MONITORING | New Relic - Publish metrics to New Relic
+wavefront:MONITORING | Wavefront - Publish metrics to Tanzu Wavefront
+zipkin:MONITORING | Zipkin - Expose span and trace IDs to Zipkin
+sentry:MONITORING | Sentry - Error tracking and performance monitoring
+# DEVTOOLS
+devtools:DEVTOOLS | Spring Boot DevTools - Fast application restarts and LiveReload
+docker-compose:DEVTOOLS | Docker Compose Support - Docker Compose for development
+native:DEVTOOLS | GraalVM Native - Compile to native executable with GraalVM
+# TESTING
+testcontainers:TESTING | Testcontainers - Docker containers for integration testing
+restdocs:TESTING | Spring REST Docs - Document RESTful services
+cloud-contract-verifier:TESTING | Contract Verifier - Consumer Driven Contract testing
+# CLOUD
+cloud-config-client:CLOUD | Config Client - Spring Cloud Config client
+cloud-config-server:CLOUD | Config Server - Centralized configuration server
+cloud-eureka:CLOUD | Eureka Client - Service registration and discovery
+cloud-eureka-server:CLOUD | Eureka Server - Service registry server
+cloud-gateway:CLOUD | Gateway - API Gateway on Spring WebFlux
+cloud-gateway-reactive:CLOUD | Reactive Gateway - Reactive API Gateway
+cloud-feign:CLOUD | OpenFeign - Declarative REST client
+cloud-resilience4j:CLOUD | Resilience4j - Circuit breaker with Resilience4j
+cloud-loadbalancer:CLOUD | Load Balancer - Client-side load balancing
+cloud-function:CLOUD | Cloud Function - Business logic via functions
+cloud-stream:CLOUD | Cloud Stream - Event-driven microservices framework
+cloud-bus:CLOUD | Cloud Bus - Link distributed system nodes
+# TEMPLATE
+thymeleaf:TEMPLATE | Thymeleaf - Modern server-side template engine
+freemarker:TEMPLATE | Freemarker - Java template engine
+mustache:TEMPLATE | Mustache - Logic-less template engine
+groovy-templates:TEMPLATE | Groovy Templates - Groovy templating engine
+jte:TEMPLATE | JTE - Secure and lightweight template engine
+# BATCH
+batch:BATCH | Spring Batch - Batch processing framework
+batch-jdbc:BATCH | Batch JDBC - JDBC support for Spring Batch
+quartz:BATCH | Quartz Scheduler - Enterprise job scheduling
+# CACHE
+cache:CACHE | Cache - Spring caching abstraction
+# SESSION
+session-data-redis:SESSION | Spring Session Redis - Redis-backed HTTP sessions
+session-data-mongodb:SESSION | Spring Session MongoDB - MongoDB-backed HTTP sessions
+session-jdbc:SESSION | Spring Session JDBC - JDBC-backed HTTP sessions
+session-hazelcast:SESSION | Spring Session Hazelcast - Hazelcast-backed HTTP sessions
+# AI
+spring-ai-openai:AI | Spring AI OpenAI - ChatGPT and OpenAI integration
+spring-ai-ollama:AI | Spring AI Ollama - Run local AI models with Ollama
+spring-ai-anthropic:AI | Spring AI Anthropic - Claude AI models integration
+spring-ai-azure-openai:AI | Spring AI Azure OpenAI - Azure OpenAI integration
+spring-ai-google-genai:AI | Spring AI Google - Google Gemini AI models
+spring-ai-vectordb-pgvector:AI | PGVector - PostgreSQL vector database for AI
+spring-ai-vectordb-redis:AI | Redis Vector - Redis vector database for AI
+# GRPC
+spring-grpc:GRPC | Spring gRPC - High performance RPC with gRPC
+# UTILITIES
+lombok:UTILITIES | Lombok - Reduce boilerplate (getters/setters/builders)
+configuration-processor:UTILITIES | Configuration Processor - Metadata for @ConfigurationProperties
+mail:UTILITIES | Java Mail - Send email using Java Mail
+modulith:UTILITIES | Modulith - Build modular monolithic applications
+spring-shell:UTILITIES | Spring Shell - Build command line applications
+EOF
+)
+
+# ============================================================================
+# Jakarta EE Feature Database
+# ============================================================================
+
+JAKARTA_FEATURE_DATABASE=$(cat << 'EOF'
+# PROFILES
+platform-api:PROFILES | Jakarta EE Platform API - Full enterprise API set
+web-profile:PROFILES | Jakarta EE Web Profile API - Servlet/JSP/CDI/JPA web stack
+core-profile:PROFILES | Jakarta EE Core Profile API - CDI, REST, JSON, annotations
+# WEB
+servlet:WEB | Servlet - HTTP request/response web applications
+jsp:WEB | JSP - Java server pages
+jstl:WEB | JSTL - JSP standard tag library
+expression-language:WEB | Expression Language - EL API for JSP/Faces
+websocket:WEB | WebSocket - Bidirectional web communication
+faces:WEB | Faces - Component-based server-side UI
+# REST
+jax-rs:REST | RESTful Web Services (JAX-RS) - REST API specification
+jersey-server:REST | Eclipse Jersey Server - JAX-RS implementation for Servlet containers
+jersey-client:REST | Eclipse Jersey Client - JAX-RS client API implementation
+jersey-json:REST | Jersey Jackson JSON - JSON support for Jersey
+jersey-hk2:REST | Jersey HK2 Injection - Jersey dependency injection runtime
+jersey-cdi:REST | Jersey CDI Integration - CDI bridge for Jersey
+# ENTERPRISE
+cdi:ENTERPRISE | CDI - Contexts and Dependency Injection
+bean-validation:ENTERPRISE | Bean Validation - Validate models and inputs
+jpa:ENTERPRISE | Persistence (JPA) - Object relational persistence API
+jta:ENTERPRISE | Transactions (JTA) - Transaction API
+ejb:ENTERPRISE | Enterprise Beans (EJB) - Enterprise component model
+jms:ENTERPRISE | Messaging (JMS) - Message queues and topics
+mail:ENTERPRISE | Mail - Email integration
+security:ENTERPRISE | Security - Jakarta Security API
+batch:ENTERPRISE | Batch - Batch processing API
+concurrency:ENTERPRISE | Concurrency - Managed executor services
+connectors:ENTERPRISE | Connectors - Resource adapter API
+annotations:ENTERPRISE | Annotations - Common annotations API
+interceptors:ENTERPRISE | Interceptors - Method interception API
+# IMPLEMENTATIONS
+weld-se:IMPLEMENTATIONS | Weld SE - CDI runtime useful for Tomcat/testing
+hibernate-validator:IMPLEMENTATIONS | Hibernate Validator - Bean Validation implementation
+hibernate-orm:IMPLEMENTATIONS | Hibernate ORM - JPA implementation
+eclipselink:IMPLEMENTATIONS | EclipseLink - JPA implementation
+mojarra:IMPLEMENTATIONS | Mojarra - Faces implementation
+yasson:IMPLEMENTATIONS | Yasson - JSON-B implementation
+parsson:IMPLEMENTATIONS | Parsson - JSON-P implementation
+# DATABASE
+h2:DATABASE | H2 - Embedded development database
+postgresql:DATABASE | PostgreSQL JDBC driver
+mysql:DATABASE | MySQL JDBC driver
+# TESTING
+testcontainers:TESTING | Testcontainers - Docker-backed integration tests
+mockito:TESTING | Mockito - Mocking framework
+assertj:TESTING | AssertJ - Fluent assertions
+# UTILITIES
+lombok:UTILITIES | Lombok - Reduce Java boilerplate
+EOF
+)
+
+# ============================================================================
+# Main Script
+# ============================================================================
+
+# Show help if requested
+if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    cat << 'EOF'
+ Java Project Generator
+
+Usage: 
+  new-java                        - Interactive mode (all prompts)
+  new-java <project-name>         - Skip project name prompt
+  new-java <project-name> <Main>  - Skip project name and main class prompts
+
+Examples:
+  new-java                        - Fully interactive
+  new-java my-app                 - Use "my-app" as project name
+  new-java my-app MyApplication   - Use "my-app" and "MyApplication" as main class
+
+Options:
+  -h, --help                      - Show this help message
+
+EOF
+    exit 0
+fi
+
+# Parse command-line arguments
+ARG_PROJECT_NAME="$1"
+ARG_MAIN_CLASS="$2"
+
+# Check dependencies
+check_command gum "brew install gum or pacman -S gum"
+check_command fzf "brew install fzf or pacman -S fzf"
+check_command mvn "brew install maven or pacman -S maven"
+
+# Welcome screen
+gum_header " Java Project Generator" "Create Maven, JavaFX, Spring Boot, or Jakarta EE projects"
+
+echo ""
+
+# Project type selection
+PROJECT_TYPE=$(gum choose \
+    --header.foreground "$GOLD" \
+    --cursor.foreground "$IRIS" \
+    --selected.foreground "$FOAM" \
+    --header " Select project type:" \
+    " Maven (Standard Java)" \
+    " JavaFX (GUI Application)" \
+    " Spring Boot (Web/API)" \
+    " Jakarta EE (Enterprise/Web)")
+
+# Remove nerd font prefix for processing
+# Extract just the key identifier: Maven, JavaFX, Spring, or Jakarta
+PROJECT_TYPE_CLEAN=$(echo "$PROJECT_TYPE" | sed 's/^[[:space:]]*//' | sed 's/ (.*//' | awk '{print $1}')
+
+echo ""
+gum_section " Project Configuration"
+echo ""
+
+# Get project name with validation
+if [ -n "$ARG_PROJECT_NAME" ]; then
+    # Use argument if provided
+    PROJECT_NAME="$ARG_PROJECT_NAME"
+    
+    # Validate the provided name
+    if ! validate_project_name "$PROJECT_NAME"; then
+        gum_error "Invalid project name: $PROJECT_NAME"
+        gum_error "Use lowercase letters, numbers, and hyphens only."
+        exit 1
+    fi
+    
+    gum_info "Using project name: $PROJECT_NAME"
+    echo ""
+else
+    # Interactive prompt
+    while true; do
+        PROJECT_NAME=$(gum input \
+            --prompt.foreground "$FOAM" \
+            --placeholder "my-awesome-app" \
+            --header " Project name (lowercase, alphanumeric, hyphens):" \
+            --header.foreground "$SUBTLE" \
+            --prompt " ")
+        
+        if [ -z "$PROJECT_NAME" ]; then
+            gum_error "Project name cannot be empty"
+            continue
+        fi
+        
+        if ! validate_project_name "$PROJECT_NAME"; then
+            gum_error "Invalid name. Use lowercase letters, numbers, and hyphens only."
+            continue
+        fi
+        
+        break
+    done
+fi
+
+# Get main class name (context-aware)
+if [ "$PROJECT_TYPE_CLEAN" = "Maven" ]; then
+    DEFAULT_MAIN="Main"
+elif [ "$PROJECT_TYPE_CLEAN" = "JavaFX" ]; then
+    DEFAULT_MAIN="App"
+fi
+
+if [ "$PROJECT_TYPE_CLEAN" != "Spring" ] && [ "$PROJECT_TYPE_CLEAN" != "Jakarta" ]; then
+    if [ -n "$ARG_MAIN_CLASS" ]; then
+        # Use argument if provided
+        MAIN_CLASS="$ARG_MAIN_CLASS"
+        
+        # Validate the provided class name
+        if ! validate_class_name "$MAIN_CLASS"; then
+            gum_error "Invalid main class name: $MAIN_CLASS"
+            gum_error "Use PascalCase (e.g., MyApp, MainClass)."
+            exit 1
+        fi
+        
+        gum_info "Using main class: $MAIN_CLASS"
+        echo ""
+    else
+        # Interactive prompt
+        echo ""
+        while true; do
+            MAIN_CLASS=$(gum input \
+                --prompt.foreground "$FOAM" \
+                --placeholder "$DEFAULT_MAIN" \
+                --value "$DEFAULT_MAIN" \
+                --header " Main class name (PascalCase):" \
+                --header.foreground "$SUBTLE" \
+                --prompt " ")
+            
+            if [ -z "$MAIN_CLASS" ]; then
+                MAIN_CLASS="$DEFAULT_MAIN"
+            fi
+            
+            if ! validate_class_name "$MAIN_CLASS"; then
+                gum_error "Invalid class name. Use PascalCase (e.g., MyApp, MainClass)."
+                continue
+            fi
+            
+            break
+        done
+    fi
+fi
+
+# JavaFX structure selection
+if [ "$PROJECT_TYPE_CLEAN" = "JavaFX" ]; then
+    echo ""
+    JAVAFX_STRUCTURE=$(gum choose \
+        --header.foreground "$GOLD" \
+        --cursor.foreground "$IRIS" \
+        --selected.foreground "$FOAM" \
+        --header " Select JavaFX structure:" \
+        " Basic (No FXML)" \
+        " FXML")
+    JAVAFX_STRUCTURE_CLEAN=$(echo "$JAVAFX_STRUCTURE" | sed 's/^[[:space:]]*//' | sed 's/ (.*//')
+fi
+
+# Spring Boot specific inputs
+if [ "$PROJECT_TYPE_CLEAN" = "Spring" ]; then
+    echo ""
+    APP_NAME=$(gum input \
+        --prompt.foreground "$FOAM" \
+        --placeholder "$PROJECT_NAME" \
+        --value "$PROJECT_NAME" \
+        --header " Application name:" \
+        --header.foreground "$SUBTLE" \
+        --prompt " ")
+    
+    echo ""
+    DESCRIPTION=$(gum input \
+        --prompt.foreground "$FOAM" \
+        --placeholder "Demo project for Spring Boot" \
+        --value "Demo project for Spring Boot" \
+        --header " Description:" \
+        --header.foreground "$SUBTLE" \
+        --prompt " ")
+fi
+
+# Jakarta EE specific inputs
+if [ "$PROJECT_TYPE_CLEAN" = "Jakarta" ]; then
+    echo ""
+    JAKARTA_TEMPLATE=$(gum choose \
+        --header.foreground "$GOLD" \
+        --cursor.foreground "$IRIS" \
+        --selected.foreground "$FOAM" \
+        --header " Select Jakarta EE template:" \
+        " Web application" \
+        " REST service" \
+        " Library")
+    JAKARTA_TEMPLATE=$(trim "$JAKARTA_TEMPLATE")
+
+    echo ""
+    JAKARTA_VERSION_LABEL=$(gum choose \
+        --header.foreground "$GOLD" \
+        --cursor.foreground "$IRIS" \
+        --selected.foreground "$FOAM" \
+        --header " Select Jakarta EE version:" \
+        " Jakarta EE 11" \
+        " Jakarta EE 10" \
+        " Jakarta EE 9.1" \
+        " Jakarta EE 9" \
+        " Java EE 8 (javax)")
+    JAKARTA_VERSION=$(normalize_jakarta_version "$(trim "$JAKARTA_VERSION_LABEL")")
+
+    echo ""
+    JAVA_VERSION=$(gum choose \
+        --header.foreground "$GOLD" \
+        --cursor.foreground "$IRIS" \
+        --selected.foreground "$FOAM" \
+        --header " Select Java SE version:" \
+        "21" \
+        "17" \
+        "11" \
+        "8")
+    JAVA_VERSION=$(trim "$JAVA_VERSION")
+
+    echo ""
+    JAKARTA_SERVER_LABEL=$(gum choose \
+        --header.foreground "$GOLD" \
+        --cursor.foreground "$IRIS" \
+        --selected.foreground "$FOAM" \
+        --header " Select application server/runtime:" \
+        " None" \
+        " Tomcat 11 local server" \
+        " Tomcat 11 remote client" \
+        " Tomcat 10.1 local server" \
+        " Tomcat 10.1 remote client" \
+        " Tomcat 10 local server" \
+        " Tomcat 10 remote client" \
+        " Tomcat 9 local server" \
+        " Tomcat 9 remote client" \
+        " GlassFish" \
+        " Payara" \
+        " WildFly" \
+        " Open Liberty" \
+        " TomEE")
+    JAKARTA_SERVER=$(normalize_jakarta_server "$(trim "$JAKARTA_SERVER_LABEL")")
+
+    jakarta_set_versions
+
+    case "$JAKARTA_TEMPLATE" in
+        "REST service")
+            JAKARTA_DEFAULT_FEATURES="servlet jax-rs jersey-server jersey-json jersey-hk2 cdi weld-se"
+            ;;
+        "Web application")
+            JAKARTA_DEFAULT_FEATURES="servlet jsp"
+            ;;
+        *)
+            JAKARTA_DEFAULT_FEATURES=""
+            ;;
+    esac
+
+    echo ""
+    gum_section " Jakarta EE Feature Selection"
+    echo ""
+    gum_info "Template defaults will be included automatically: $JAKARTA_DEFAULT_FEATURES"
+
+    JAKARTA_SELECTED=$(select_database_entries \
+        "$JAKARTA_FEATURE_DATABASE" \
+        " Select Jakarta EE profile/features (TAB=multi-select, ENTER=confirm): " \
+        "Optional: select one broad profile. Or select individual web, REST, enterprise APIs, implementations, databases, and testing.")
+
+    JAKARTA_SELECTED_FEATURES="$JAKARTA_DEFAULT_FEATURES"
+    if [ -n "$JAKARTA_SELECTED" ]; then
+        while IFS= read -r display_line; do
+            feature_id=$(echo "$display_line" | cut -d'|' -f2)
+            if [ -n "$feature_id" ]; then
+                JAKARTA_SELECTED_FEATURES="$JAKARTA_SELECTED_FEATURES $feature_id"
+            fi
+        done <<< "$JAKARTA_SELECTED"
+    fi
+
+    if [[ "$JAKARTA_SERVER" == tomcat* ]] && [ "$JAKARTA_TEMPLATE" != "Library" ]; then
+        JAKARTA_SELECTED_FEATURES="$JAKARTA_SELECTED_FEATURES servlet"
+    fi
+
+    validate_jakarta_selection
+fi
+
+# Set base package
+GROUP_ID="dev.quietghost"
+
+# Calculate package name for Spring Boot
+if [ "$PROJECT_TYPE_CLEAN" = "Spring" ]; then
+    PACKAGE_NAME="$GROUP_ID.${PROJECT_NAME//-/}"
+fi
+
+# Calculate package name for Jakarta EE
+if [ "$PROJECT_TYPE_CLEAN" = "Jakarta" ]; then
+    PACKAGE_NAME="$GROUP_ID.${PROJECT_NAME//-/}"
+fi
+
+echo ""
+gum_section " Project Summary"
+echo ""
+
+# Display summary
+gum style \
+    --border "rounded" \
+    --border-foreground "$PINE" \
+    --padding "1 2" \
+    --margin "0 2" \
+    "$(gum style --foreground "$FOAM" "Type:") $PROJECT_TYPE_CLEAN" \
+    "$(gum style --foreground "$FOAM" "Name:") $PROJECT_NAME" \
+    "$(gum style --foreground "$FOAM" "Package:") $GROUP_ID" \
+    "$(if [ "$PROJECT_TYPE_CLEAN" = "JavaFX" ]; then echo "$(gum style --foreground "$FOAM" "Structure:") $JAVAFX_STRUCTURE_CLEAN"; fi)" \
+    "$(if [ "$PROJECT_TYPE_CLEAN" = "Jakarta" ]; then echo "$(gum style --foreground "$FOAM" "Template:") $JAKARTA_TEMPLATE"; fi)" \
+    "$(if [ "$PROJECT_TYPE_CLEAN" = "Jakarta" ]; then echo "$(gum style --foreground "$FOAM" "Jakarta EE:") $JAKARTA_VERSION / $JAKARTA_PROFILE / Java $JAVA_VERSION"; fi)" \
+    "$(if [ "$PROJECT_TYPE_CLEAN" = "Jakarta" ]; then echo "$(gum style --foreground "$FOAM" "Runtime:") $JAKARTA_SERVER"; fi)" \
+    "$(if [ "$PROJECT_TYPE_CLEAN" = "Jakarta" ]; then echo "$(gum style --foreground "$FOAM" "Features:") $JAKARTA_SELECTED_FEATURES"; fi)" \
+    "$(if [ "$PROJECT_TYPE_CLEAN" != "Spring" ] && [ "$PROJECT_TYPE_CLEAN" != "Jakarta" ]; then echo "$(gum style --foreground "$FOAM" "Main Class:") $MAIN_CLASS"; fi)"
+
+echo ""
+
+# Confirm before proceeding
+if ! gum confirm \
+    --selected.foreground "$FOAM" \
+    --unselected.foreground "$LOVE" \
+    --affirmative " Create Project" \
+    --negative " Cancel" \
+    "Proceed with project creation?"; then
+    gum_error "Project creation cancelled"
+    exit 0
+fi
+
+echo ""
+
+# ============================================================================
+# Project Generation
+# ============================================================================
+
+case "$PROJECT_TYPE_CLEAN" in
+    "Maven")
+        # Generate Maven project
+        gum_info "Generating Maven project..."
+        echo ""
+        
+        gum spin \
+            --spinner dot \
+            --title " Creating Maven archetype..." \
+            --title.foreground "$IRIS" \
+            --spinner.foreground "$FOAM" \
+            -- mvn archetype:generate -B \
+                -DarchetypeGroupId=org.apache.maven.archetypes \
+                -DarchetypeArtifactId=maven-archetype-quickstart \
+                -DarchetypeVersion=1.5 \
+                -DgroupId=$GROUP_ID \
+                -DartifactId=$PROJECT_NAME \
+                -Dpackage=$GROUP_ID \
+                -Dversion=1.0-SNAPSHOT
+        
+        if [ $? -ne 0 ]; then
+            gum_error "Failed to create Maven project"
+            exit 1
+        fi
+        
+        cd "$PROJECT_NAME"
+        
+        maven_select_and_add_dependencies
+        
+        # Update Java version to 21
+        gum_info "Setting Java version to 21..."
+        sed -i 's/<maven\.compiler\.release>[0-9]*<\/maven\.compiler\.release>/<maven.compiler.release>21<\/maven.compiler.release>/' pom.xml
+        sed -i 's/<maven\.compiler\.source>[0-9]*<\/maven\.compiler\.source>/<maven.compiler.source>21<\/maven.compiler.source>/' pom.xml
+        sed -i 's/<maven\.compiler\.target>[0-9]*<\/maven\.compiler\.target>/<maven.compiler.target>21<\/maven.compiler.target>/' pom.xml
+        
+        # Rename App.java if needed
+        if [ "$MAIN_CLASS" != "App" ]; then
+            gum_info "Renaming App.java to ${MAIN_CLASS}.java..."
+            
+            app_file=$(find src/main/java -name "App.java" -type f)
+            
+            if [ -n "$app_file" ]; then
+                sed -i "s/\bApp\b/${MAIN_CLASS}/g" "$app_file"
+                new_file=$(echo "$app_file" | sed "s/App\.java/${MAIN_CLASS}.java/")
+                mv "$app_file" "$new_file"
+                
+                find src/test/java -name "*.java" -type f -exec sed -i "s/\bApp\b/${MAIN_CLASS}/g" {} \;
+                
+                test_file=$(find src/test/java -name "AppTest.java" -type f)
+                if [ -n "$test_file" ]; then
+                    sed -i "s/\bAppTest\b/${MAIN_CLASS}Test/g" "$test_file"
+                    new_test_file=$(echo "$test_file" | sed "s/AppTest\.java/${MAIN_CLASS}Test.java/")
+                    mv "$test_file" "$new_test_file"
+                fi
+                
+                gum_success "Successfully renamed all App references to ${MAIN_CLASS}"
+            fi
+        fi
+        ;;
+        
+    "JavaFX")
+        # Generate JavaFX project
+        gum_info "Generating JavaFX project..."
+        echo ""
+        
+        package_name="${PROJECT_NAME//-/}"
+        project_title=$(echo "$package_name" | sed 's/.*/\L&/; s/^./\U&/')
+
+        if [ "$JAVAFX_STRUCTURE_CLEAN" = "FXML" ]; then
+            javafx_archetype="javafx-archetype-fxml"
+        else
+            javafx_archetype="javafx-archetype-simple"
+        fi
+        
+        gum spin \
+            --spinner dot \
+            --title " Creating JavaFX archetype..." \
+            --title.foreground "$IRIS" \
+            --spinner.foreground "$FOAM" \
+            -- mvn archetype:generate -B \
+                -DarchetypeGroupId=org.openjfx \
+                -DarchetypeArtifactId=$javafx_archetype \
+                -DarchetypeVersion=0.0.6 \
+                -DgroupId=$GROUP_ID \
+                -DartifactId=$PROJECT_NAME \
+                -Dpackage=$GROUP_ID.$package_name \
+                -Dversion=1.0-SNAPSHOT \
+                -Djavafx-version=21
+        
+        if [ $? -ne 0 ]; then
+            gum_error "Failed to create JavaFX project"
+            exit 1
+        fi
+        
+        cd "$PROJECT_NAME"
+
+        JAVA_VERSION=$(detect_java_major_version) || {
+            gum_error "Failed to detect Java version from Maven or javac. pom.xml was generated, but compiler settings were not updated."
+            gum_info "Set JAVA_HOME to your JDK or ensure javac is available, then update pom.xml manually."
+            exit 1
+        }
+
+        gum_info "Setting Java compiler version to $JAVA_VERSION..."
+        set_maven_compiler_version pom.xml "$JAVA_VERSION"
+
+        maven_select_and_add_dependencies
+
+        app_file=$(find src/main/java -name "App.java" -type f)
+
+        if [ "$JAVAFX_STRUCTURE_CLEAN" = "Basic" ] && [ -n "$app_file" ]; then
+            cat > "$app_file" << EOF
+package $GROUP_ID.$package_name;
+
+import javafx.application.Application;
+import javafx.scene.Scene;
+import javafx.scene.layout.Pane;
+import javafx.stage.Stage;
+
+public class App extends Application {
+    @Override
+    public void start(Stage primaryStage) {
+        Pane root = new Pane();
+        Scene scene = new Scene(root, 640, 480);
+        primaryStage.setTitle("$project_title");
+        primaryStage.setScene(scene);
+        primaryStage.show();
+    }
+
+    public static void main(String[] args) {
+        launch(args);
+    }
+}
+EOF
+        fi
+        
+        # Rename App.java if custom main class specified
+        if [ "$MAIN_CLASS" != "App" ]; then
+            gum_info "Renaming App.java to ${MAIN_CLASS}.java..."
+            
+            app_file=$(find src/main/java -name "App.java" -type f)
+            if [ -n "$app_file" ]; then
+                sed -i "s/\bApp\b/${MAIN_CLASS}/g" "$app_file"
+                new_file=$(echo "$app_file" | sed "s/App\.java/${MAIN_CLASS}.java/")
+                mv "$app_file" "$new_file"
+                
+                find src/main/java -name "*.java" -type f -exec sed -i "s/\bApp\b/${MAIN_CLASS}/g" {} \;
+                
+                if [ -f "src/main/java/module-info.java" ]; then
+                    sed -i "s/\bApp\b/${MAIN_CLASS}/g" src/main/java/module-info.java
+                fi
+                
+                sed -i "s/\bApp\b/${MAIN_CLASS}/g" pom.xml
+
+                if [ "$JAVAFX_STRUCTURE_CLEAN" = "FXML" ]; then
+                    find src/main/resources -name "*.fxml" -type f -exec sed -i "s/\bApp\b/${MAIN_CLASS}/g" {} \;
+                fi
+                
+                gum_success "Successfully renamed all App references to ${MAIN_CLASS}"
+            fi
+        fi
+
+        sed -i "/<\/properties>/i\        <javafx.mainClass>$GROUP_ID.$package_name.$MAIN_CLASS</javafx.mainClass>" pom.xml
+        sed -i 's|<mainClass>.*</mainClass>|<mainClass>${javafx.mainClass}</mainClass>|' pom.xml
+        ;;
+
+    "Jakarta")
+        gum_info "Generating Jakarta EE project..."
+        echo ""
+
+        if [ -d "$PROJECT_NAME" ]; then
+            echo ""
+            if ! gum confirm \
+                --selected.foreground "$FOAM" \
+                --unselected.foreground "$LOVE" \
+                "Directory '$PROJECT_NAME' exists. Overwrite?"; then
+                gum_error "Cancelled"
+                exit 0
+            fi
+            rm -rf "$PROJECT_NAME"
+        fi
+
+        mkdir -p "$PROJECT_NAME"
+        cd "$PROJECT_NAME"
+
+        PACKAGE_PATH="${PACKAGE_NAME//./\/}"
+        CLASS_BASE=$(pascal_case "$PROJECT_NAME")
+        ARTIFACT_PACKAGING="war"
+
+        if [ "$JAKARTA_TEMPLATE" = "Library" ]; then
+            ARTIFACT_PACKAGING="jar"
+        fi
+
+        mkdir -p "src/main/java/$PACKAGE_PATH" "src/test/java/$PACKAGE_PATH"
+        if [ "$ARTIFACT_PACKAGING" = "war" ]; then
+            mkdir -p src/main/webapp/WEB-INF
+        fi
+
+        deps_file=$(mktemp)
+        JAKARTA_DEP_KEYS=""
+
+        if [ "$JAKARTA_TEMPLATE" != "Library" ]; then
+            case "$JAKARTA_PROFILE" in
+                core) jakarta_add_feature_dependency core-profile "$deps_file" ;;
+                web) jakarta_add_feature_dependency web-profile "$deps_file" ;;
+                full) jakarta_add_feature_dependency platform-api "$deps_file" ;;
+            esac
+        fi
+
+        for feature in $JAKARTA_SELECTED_FEATURES; do
+            jakarta_add_feature_dependency "$feature" "$deps_file"
+        done
+
+        jakarta_add_dependency "$deps_file" org.junit.jupiter junit-jupiter-api "\${junit.version}" test
+        jakarta_add_dependency "$deps_file" org.junit.jupiter junit-jupiter-engine "\${junit.version}" test
+
+        deps_xml=$(cat "$deps_file")
+        rm -f "$deps_file"
+
+        cat > pom.xml << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>$GROUP_ID</groupId>
+    <artifactId>$PROJECT_NAME</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <name>$PROJECT_NAME</name>
+    <packaging>$ARTIFACT_PACKAGING</packaging>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.target>$JAVA_VERSION</maven.compiler.target>
+        <maven.compiler.source>$JAVA_VERSION</maven.compiler.source>
+        <junit.version>5.13.2</junit.version>
+    </properties>
+
+    <dependencies>
+$deps_xml
+    </dependencies>
+
+    <build>
+        <finalName>\${project.artifactId}</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+            </plugin>
+EOF
+
+        if [ "$ARTIFACT_PACKAGING" = "war" ]; then
+            cat >> pom.xml << EOF
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-war-plugin</artifactId>
+                <version>3.4.0</version>
+            </plugin>
+EOF
+        fi
+
+        cat >> pom.xml << EOF
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.2</version>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+EOF
+
+        if [ "$ARTIFACT_PACKAGING" = "war" ]; then
+            if [ "$JAKARTA_VERSION" = "8" ]; then
+                cat > src/main/webapp/WEB-INF/web.xml << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<web-app xmlns="http://xmlns.jcp.org/xml/ns/javaee"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://xmlns.jcp.org/xml/ns/javaee http://xmlns.jcp.org/xml/ns/javaee/web-app_4_0.xsd"
+         version="4.0">
+</web-app>
+EOF
+            else
+                cat > src/main/webapp/WEB-INF/web.xml << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<web-app xmlns="https://jakarta.ee/xml/ns/jakartaee"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="https://jakarta.ee/xml/ns/jakartaee https://jakarta.ee/xml/ns/jakartaee/web-app_6_0.xsd"
+         version="6.0">
+</web-app>
+EOF
+            fi
+        fi
+
+        if [ "$JAKARTA_TEMPLATE" = "Web application" ]; then
+            cat > "src/main/java/$PACKAGE_PATH/HelloServlet.java" << EOF
+package $PACKAGE_NAME;
+
+import java.io.*;
+
+import $EE_IMPORT_PACKAGE.servlet.http.*;
+import $EE_IMPORT_PACKAGE.servlet.annotation.*;
+
+@WebServlet(name = "helloServlet", value = "/hello-servlet")
+public class HelloServlet extends HttpServlet {
+    private String message;
+
+    public void init() {
+        message = "Hello World!";
+    }
+
+    public void doGet(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        response.setContentType("text/html");
+
+        // Hello
+        PrintWriter out = response.getWriter();
+        out.println("<html><body>");
+        out.println("<h1>" + message + "</h1>");
+        out.println("</body></html>");
+    }
+
+    public void destroy() {
+    }
+}
+EOF
+
+            cat > src/main/webapp/index.jsp << EOF
+<%@ page contentType="text/html; charset=UTF-8" pageEncoding="UTF-8" %>
+<!DOCTYPE html>
+<html>
+<head>
+    <title>JSP - Hello World</title>
+</head>
+<body>
+<h1><%= "Hello World!" %>
+</h1>
+<br/>
+<a href="hello-servlet">Hello Servlet</a>
+</body>
+</html>
+EOF
+        elif [ "$JAKARTA_TEMPLATE" = "REST service" ]; then
+            cat > "src/main/java/$PACKAGE_PATH/HelloApplication.java" << EOF
+package $PACKAGE_NAME;
+
+import $EE_IMPORT_PACKAGE.ws.rs.ApplicationPath;
+import $EE_IMPORT_PACKAGE.ws.rs.core.Application;
+
+@ApplicationPath("/api")
+public class HelloApplication extends Application {
+}
+EOF
+
+            cat > "src/main/java/$PACKAGE_PATH/HelloResource.java" << EOF
+package $PACKAGE_NAME;
+
+import $EE_IMPORT_PACKAGE.ws.rs.GET;
+import $EE_IMPORT_PACKAGE.ws.rs.Path;
+import $EE_IMPORT_PACKAGE.ws.rs.Produces;
+import $EE_IMPORT_PACKAGE.ws.rs.core.MediaType;
+
+@Path("/hello-world")
+public class HelloResource {
+    @GET
+    @Produces(MediaType.TEXT_PLAIN)
+    public String hello() {
+        return "Hello, World!";
+    }
+}
+EOF
+
+            cat > src/main/webapp/index.html << EOF
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>$PROJECT_NAME</title>
+</head>
+<body>
+<h1>Jakarta EE REST service</h1>
+<p><a href="api/hello-world">GET /api/hello-world</a></p>
+</body>
+</html>
+EOF
+        else
+            cat > "src/main/java/$PACKAGE_PATH/${CLASS_BASE}Library.java" << EOF
+package $PACKAGE_NAME;
+
+public final class ${CLASS_BASE}Library {
+    private ${CLASS_BASE}Library() {
+    }
+
+    public static String name() {
+        return "$PROJECT_NAME";
+    }
+}
+EOF
+        fi
+
+        cat > "src/test/java/$PACKAGE_PATH/${CLASS_BASE}Test.java" << EOF
+package $PACKAGE_NAME;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.junit.jupiter.api.Test;
+
+class ${CLASS_BASE}Test {
+    @Test
+    void projectIsGenerated() {
+        assertTrue(true);
+    }
+}
+EOF
+
+        cat > .gitignore << 'EOF'
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+.kotlin
+
+### IntelliJ IDEA ###
+.idea/modules.xml
+.idea/jarRepositories.xml
+.idea/compiler.xml
+.idea/libraries/
+*.iws
+*.iml
+*.ipr
+
+### Eclipse ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### VS Code ###
+.vscode/
+
+### Mac OS ###
+.DS_Store
+EOF
+
+        gum spin \
+            --spinner dot \
+            --title " Adding Maven wrapper..." \
+            --title.foreground "$IRIS" \
+            --spinner.foreground "$FOAM" \
+            -- mvn -q -N wrapper:wrapper -Dmaven=3.9.6
+
+        cat > README.md << EOF
+# $PROJECT_NAME
+
+Generated Jakarta EE project.
+
+- Template: $JAKARTA_TEMPLATE
+- Jakarta EE version: $JAKARTA_VERSION
+- Profile/API scope: $JAKARTA_PROFILE
+- Java version: $JAVA_VERSION
+- Runtime: $JAKARTA_SERVER
+- Features: $JAKARTA_SELECTED_FEATURES
+
+## Build
+
+\`mvn clean package\`
+EOF
+
+        if [ "$JAKARTA_TEMPLATE" = "REST service" ]; then
+            cat >> README.md << EOF
+
+## Endpoint
+
+\`/api/hello-world\`
+EOF
+        elif [ "$JAKARTA_TEMPLATE" = "Web application" ]; then
+            cat >> README.md << EOF
+
+## Endpoint
+
+\`/hello-servlet\`
+EOF
+        fi
+
+        if [[ "$JAKARTA_SERVER" == tomcat*-local ]]; then
+            cat >> README.md << EOF
+
+## Run On Local Tomcat
+
+Configure Tomcat in your IDE, or use this dotfiles Neovim Java runner from inside the project:
+
+\`<leader>jf\`
+EOF
+        elif [[ "$JAKARTA_SERVER" == tomcat*-remote ]]; then
+            cat >> README.md << EOF
+
+## Deploy To Remote Tomcat
+
+Build the WAR with \`mvn clean package\`, then deploy \`target/$PROJECT_NAME.war\` with your Tomcat Manager or IDE run configuration.
+EOF
+        fi
+
+        gum_success "Jakarta EE project generated"
+        ;;
+
+    "Spring")
+        # Check Spring CLI
+        check_command spring "sdk install springboot"
+        
+        # Validate artifact
+        if ! validate_project_name "$PROJECT_NAME"; then
+            gum_error "Invalid artifact name for Spring Boot"
+            exit 1
+        fi
+        
+        # Check if directory exists
+        if [ -d "$PROJECT_NAME" ]; then
+            echo ""
+            if ! gum confirm \
+                --selected.foreground "$FOAM" \
+                --unselected.foreground "$LOVE" \
+                "Directory '$PROJECT_NAME' exists. Overwrite?"; then
+                gum_error "Cancelled"
+                exit 0
+            fi
+            rm -rf "$PROJECT_NAME"
+        fi
+        
+        echo ""
+        gum_section " Dependency Selection"
+        echo ""
+        
+        # Transform database for fzf
+        display_list=$(echo "$SPRING_DEPENDENCY_DATABASE" | grep -v "^#" | grep -v "^$" | awk -F'|' '{
+            split($1, parts, ":")
+            dep_id = parts[1]
+            category = parts[2]
+            gsub(/^[ \t]+|[ \t]+$/, "", category)
+            description = $2
+            gsub(/^[ \t]+|[ \t]+$/, "", description)
+            printf "[%s] %s|%s\n", category, description, dep_id
+        }')
+        
+        temp_db=$(mktemp)
+        echo "$SPRING_DEPENDENCY_DATABASE" > "$temp_db"
+        
+        selected=$(echo "$display_list" | fzf \
+            --multi \
+            --height=60% \
+            --border=rounded \
+            --prompt=" Select starters (TAB=multi-select, ENTER=confirm, ESC=skip): " \
+            --header="Spring Boot Starters - Categories: WEB, DATABASE, SECURITY, MESSAGING, MONITORING, etc." \
+            --preview="bash -c 'desc=\$(echo {} | cut -d\"|\" -f1 | sed \"s/^\\\[.*\\\] //\"); grep \"| \$desc\$\" $temp_db | cut -d\"|\" -f1 | cut -d\":\" -f1 | xargs'" \
+            --preview-window=down:3:wrap \
+            --bind='ctrl-a:select-all,ctrl-d:deselect-all' \
+            --color='header:italic:underline' \
+        ) || true
+        
+        rm -f "$temp_db"
+        
+        # Build dependency list
+        dependency_list=""
+        
+        if [ -n "$selected" ]; then
+            mapfile -t selected_deps <<< "$selected"
+            
+            for display_line in "${selected_deps[@]}"; do
+                dep_id=$(echo "$display_line" | cut -d'|' -f2)
+                
+                if [ -z "$dependency_list" ]; then
+                    dependency_list="$dep_id"
+                else
+                    dependency_list="$dependency_list,$dep_id"
+                fi
+            done
+            
+            echo ""
+            gum_info "Selected dependencies: $dependency_list"
+        else
+            echo ""
+            gum_info "No dependencies selected (bare Spring Boot project)"
+        fi
+        
+        # Generate project
+        echo ""
+        gum_info "Generating Spring Boot project..."
+        echo ""
+        
+        spring_cmd="spring init"
+        spring_cmd="$spring_cmd --build=maven"
+        spring_cmd="$spring_cmd --java-version=21"
+        spring_cmd="$spring_cmd --packaging=jar"
+        spring_cmd="$spring_cmd --group-id=$GROUP_ID"
+        spring_cmd="$spring_cmd --artifact-id=$PROJECT_NAME"
+        spring_cmd="$spring_cmd --name=\"$APP_NAME\""
+        spring_cmd="$spring_cmd --description=\"$DESCRIPTION\""
+        spring_cmd="$spring_cmd --package-name=$PACKAGE_NAME"
+        
+        if [ -n "$dependency_list" ]; then
+            spring_cmd="$spring_cmd --dependencies=$dependency_list"
+        fi
+        
+        spring_cmd="$spring_cmd $PROJECT_NAME"
+        
+        gum spin \
+            --spinner dot \
+            --title " Creating Spring Boot project..." \
+            --title.foreground "$IRIS" \
+            --spinner.foreground "$FOAM" \
+            -- bash -c "$spring_cmd"
+        
+        if [ $? -ne 0 ]; then
+            gum_error "Failed to create Spring Boot project"
+            exit 1
+        fi
+        
+        if [ ! -d "$PROJECT_NAME" ]; then
+            gum_error "Project directory was not created"
+            exit 1
+        fi
+        
+        cd "$PROJECT_NAME"
+        ;;
+esac
+
+# Success message
+echo ""
+gum style \
+    --foreground "$FOAM" \
+    --border "rounded" \
+    --border-foreground "$IRIS" \
+    --align "center" \
+    --width 60 \
+    --margin "1 2" \
+    --padding "1 4" \
+    " Project created successfully!" \
+    "" \
+    " Location: $(pwd)" \
+    "$(if [ "$PROJECT_TYPE_CLEAN" != "Spring" ] && [ "$PROJECT_TYPE_CLEAN" != "Jakarta" ]; then echo " Main class: ${MAIN_CLASS}.java"; fi)" \
+    " Package: $GROUP_ID" \
+    "" \
+    "Opening in Neovim..."
+
+echo ""
+
+nvim .

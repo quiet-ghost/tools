@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: wth [commit message]'
+  printf '%s\n' 'Commit all current changes and push the branch for handoff.'
+}
+
+case ${1:-} in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+esac
+
+if ! git rev-parse --show-toplevel >/dev/null 2>&1; then
+  printf '%s\n' 'wth must run inside a Git repository' >&2
+  exit 1
+fi
+
+branch=$(git symbolic-ref --quiet --short HEAD) || {
+  printf '%s\n' 'wth requires a branch; detached HEAD cannot be handed off safely' >&2
+  exit 1
+}
+
+has_upstream=false
+if git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1; then
+  has_upstream=true
+elif ! git remote get-url origin >/dev/null 2>&1; then
+  printf 'Branch %s has no upstream and this repository has no origin remote\n' "$branch" >&2
+  exit 1
+fi
+
+if [[ -n $(git status --porcelain) ]]; then
+  git status --short
+
+  if (( $# > 0 )); then
+    message="$*"
+  else
+    if ! command -v gum >/dev/null 2>&1; then
+      printf '%s\n' 'gum is required to prompt for a handoff message; pass the message as an argument instead' >&2
+      exit 1
+    fi
+    message=$(gum input --header "Hand off $branch" --value "wip: hand off $branch" </dev/tty)
+    [[ -n $message ]] || {
+      printf '%s\n' 'Handoff cancelled' >&2
+      exit 1
+    }
+    gum confirm "Commit all changes and push $branch?" </dev/tty || {
+      printf '%s\n' 'Handoff cancelled' >&2
+      exit 1
+    }
+  fi
+
+  git add --all
+  git commit -m "$message"
+else
+  printf 'Working tree is clean; pushing existing commits on %s\n' "$branch"
+fi
+
+if [[ $has_upstream == true ]]; then
+  git push
+else
+  git push --set-upstream origin "$branch"
+fi
+
+printf 'Handoff ready: %s\n' "$branch"
