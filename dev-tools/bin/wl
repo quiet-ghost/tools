@@ -1,8 +1,23 @@
 #!/usr/bin/env bash
 # Git worktree lister - Show all worktrees with formatting
-# Usage: wl
+# Usage: wl [--size]
 
 set -euo pipefail
+
+usage() {
+  printf 'Usage: wl [--size]\n'
+}
+
+if (( $# )); then
+  if [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
+    usage
+    exit 0
+  fi
+  if [[ $# != 1 || $1 != --size ]]; then
+    usage >&2
+    exit 2
+  fi
+fi
 
 _WT_PATHS=""
 if [[ -f "${BASH_SOURCE[0]%/*}/../lib/wt-paths.sh" ]]; then
@@ -16,16 +31,59 @@ fi
 # shellcheck source=../lib/wt-paths.sh
 source "$_WT_PATHS"
 
+parse_size() {
+  local path="$1" summary kib
+
+  # Read through EOF so extra records, even blank lines, cannot be lost.
+  if IFS= read -r -d '' summary; then
+    return 1
+  fi
+  summary="${summary%$'\n'}"
+  kib="${summary%%$'\t'*}"
+  [[ "$kib" =~ ^[0-9]+$ && "$summary" == "$kib"$'\t'"$path" ]] || return 1
+  printf '%s KiB' "$kib"
+}
+
+worktree_size() {
+  local path="$1" size
+
+  if [[ "$path" == /* && ! -L "$path" && -d "$path" && -r "$path" && -x "$path" ]]; then
+    if size="$(bdu --no-tui -sk -- "$path" </dev/null 2>/dev/null | parse_size "$path")" ||
+      size="$(du -sk -- "$path" </dev/null 2>/dev/null | parse_size "$path")"; then
+      printf '%s' "$size"
+      return
+    fi
+  fi
+  printf 'unavailable'
+}
+
 if ! git rev-parse --git-dir > /dev/null 2>&1; then
   echo "Error: Not in a git repository"
   exit 1
 fi
 
 MAIN_CHECKOUT="$(wt_main_checkout)"
-cd "$MAIN_CHECKOUT"
+if (( $# == 0 )); then
+  cd "$MAIN_CHECKOUT"
+fi
 
 echo "=== Git Worktrees ==="
 echo ""
+
+if [[ "${1:-}" == --size ]]; then
+  git worktree list --porcelain -z | while IFS= read -r -d '' field; do
+    [[ "$field" == "worktree "* ]] || continue
+    path="${field#worktree }"
+    if [[ "$path" == "$MAIN_CHECKOUT" ]]; then
+      label="→ main"
+    else
+      label="  $(wt_display_name_for_path "$path" "$MAIN_CHECKOUT")"
+    fi
+    printf '%s\t%s\t%s\n' "$label" "$(worktree_size "$path")" "$path"
+  done
+  echo ""
+  exit 0
+fi
 
 git worktree list | while IFS= read -r line; do
   path="${line%% *}"

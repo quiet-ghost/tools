@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: wdu [--list | -h | --help]' \
+    'Read-only storage browser for WT_ROOT (default: ~/dev/worktrees).' \
+    'In fzf: Enter descends, .. goes back, Esc or Ctrl-C quits.' \
+    '--list prints direct directories as allocated KiB<TAB>shell-escaped name.' \
+    'Non-terminal input or output implies --list.' \
+    'Unmeasured directories are omitted with a warning and exit status 1.' \
+    'Other errors exit 1; invalid arguments exit 2.'
+}
+
+die() {
+  printf 'wdu: %s\n' "$1" >&2
+  exit 1
+}
+
+interactive=false
+case "$#:${1-}" in
+  0:) if [[ -t 0 && -t 1 ]]; then interactive=true; fi ;;
+  1:--list) ;;
+  1:-h|1:--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+export LC_ALL=C
+unset CDPATH GLOBIGNORE GLOBSORT FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+set +f
+shopt -u failglob nocasematch
+shopt -s nullglob dotglob
+# Keep literal ampersands in HOME when wt_root expands a leading tilde.
+shopt -u patsub_replacement 2>/dev/null || :
+
+[[ -n ${HOME:-} ]] || die 'missing home directory'
+_WT_PATHS="${BASH_SOURCE[0]%/*}/../lib/wt-paths.sh"
+if [[ ! -f "$_WT_PATHS" ]]; then
+  _WT_PATHS="$HOME/.local/lib/wt-paths.sh"
+fi
+# shellcheck source=../lib/wt-paths.sh
+source "$_WT_PATHS" 2>/dev/null || die 'missing wt-paths.sh'
+
+# Preserve trailing newlines that belong to the directory name.
+root=$(wt_root && printf .) || die 'invalid worktree root'
+root=${root%$'\n.'}
+[[ $root == /*/* ]] || die 'unsafe worktree root'
+case "$root/" in
+  *//*|*/./*|*/../*|/proc/*|/sys/*|/dev/*) die 'unsafe worktree root' ;;
+esac
+
+# Keep scanned files out of command lookup, including /usr/bin/env shebangs.
+search_path=${PATH-}
+PATH=
+while [[ -n $search_path ]]; do
+  entry=${search_path%%:*}
+  if [[ $entry == /* ]]; then PATH+=${PATH:+:}$entry; fi
+  [[ $search_path == *:* ]] || break
+  search_path=${search_path#*:}
+done
+
+resolve_tool() {
+  local path
+  path=$(type -P "$1") || return 0
+  if [[ $path == /* && -f $path && -x $path ]]; then
+    printf '%s' "$path"
+  fi
+}
+
+bdu=$(resolve_tool bdu)
+du=$(resolve_tool du)
+if $interactive; then
+  # shellcheck source=../lib/styled-fzf.sh
+  source "${_WT_PATHS%/*}/styled-fzf.sh" 2>/dev/null || die 'missing styled-fzf.sh'
+  fzf=$(resolve_tool fzf)
+fi
+
+check_home() {
+  local home=$1
+  while [[ $home == *//* ]]; do home=${home//'//'/'/'}; done
+  home=${home%/}
+  [[ "$home/" != "$root/"* && $root != "$home/dev" ]] || die 'unsafe worktree root'
+}
+
+check_home "$HOME"
+if [[ -d $HOME ]]; then
+  physical_home=$(cd -Pe -- "$HOME" 2>/dev/null && printf '%s.' "$PWD") ||
+    die 'cannot resolve home directory'
+  check_home "${physical_home%.}"
+fi
+
+enter_directory() {
+  local rest=${1#/} path=
+  [[ $1 == "$root" || $1 == "$root/"* ]] || return 1
+  while [[ -n $rest ]]; do
+    path+=/${rest%%/*}
+    [[ ! -L $path ]] || return 1
+    [[ $rest == */* ]] || break
+    rest=${rest#*/}
+  done
+  [[ -d $1 && -r $1 && -x $1 ]] && cd -Pe -- "$1" && [[ $PWD == "$1" ]]
+}
+
+measure() {
+  local record
+  [[ -n $2 ]] || return 1
+  enter_directory "$1" || return 1
+  shift
+  # Keep stdout on fd 3; even one byte on stderr invalidates a total.
+  {
+    command "$@" </dev/null 2>&1 >&3 | { ! IFS= read -r -d '' -n 1; }
+  } 3>&1 | {
+    # Read through EOF so NULs, missing terminators and extra rows fail.
+    IFS= read -r -d '' record && return 1
+    [[ $record =~ ^([0-9]{1,17})$'\t.\n'$ ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+  }
+}
+
+insert_picker_row() {
+  local size=$((10#$1)) unit=KiB scale=1 tenths value i=${#rows[@]}
+  value=$size
+  if (( size == 0 )); then
+    unit=B
+  elif (( size >= 1024 )); then
+    for unit in MiB GiB TiB PiB EiB; do
+      scale=$((scale * 1024))
+      tenths=$(((size * 10 + scale / 2) / scale))
+      (( tenths < 10240 )) && break
+    done
+    value=$((tenths / 10)).$((tenths % 10))
+  fi
+
+  # Keep the parent first and preserve C glob order for equal totals.
+  while (( i > first_child && sizes[i-1] < size )); do
+    sizes[i]=${sizes[i-1]}
+    rows[i]=${rows[i-1]}
+    paths[i]=${paths[i-1]}
+    i=$((i - 1))
+  done
+  sizes[i]=$size
+  printf -v 'rows[i]' '%6s %-3s  %q' "$value" "$unit" "$2"
+  paths[i]=$3
+}
+
+status=0
+dir=$root
+if $interactive; then
+  trap 'exit "$status"' INT
+fi
+
+while :; do
+  enter_directory "$dir" 2>/dev/null || die 'cannot enter directory safely'
+  rows=()
+  paths=()
+  sizes=()
+  if [[ $dir != "$root" ]]; then
+    rows+=('            ..')
+    paths+=("${dir%/*}")
+  fi
+  first_child=${#rows[@]}
+  for name in *; do
+    [[ ! -L $name && -d $name ]] || continue
+    child=$dir/$name
+    [[ -n $bdu || -n $du ]] || die 'install bdu or du to measure directories'
+    if kib=$(measure "$child" "$bdu" --no-tui -sk -- . 2>/dev/null) ||
+       kib=$(measure "$child" "$du" -skP -- . 2>/dev/null); then
+      if $interactive; then
+        insert_picker_row "$kib" "$name" "$child"
+      else
+        printf -v row '%s\t%q' "$kib" "$name"
+        rows+=("$row")
+      fi
+    else
+      printf 'wdu: could not measure a directory\n' >&2
+      status=1
+    fi
+  done
+
+  ((${#rows[@]})) || exit "$status"
+  if ! $interactive; then
+    printf '%s\n' "${rows[@]}"
+    exit "$status"
+  fi
+
+  [[ -n $fzf ]] || die 'fzf required; use --list'
+  printf -v location '%q' "${root##*/}${dir#"$root"}"
+  if (( ${#location} > 28 )); then location=...${location: -25}; fi
+  if choice=$(printf '%s\n' "${rows[@]}" | styled_fzf "$fzf" --tall --no-sort --prompt="$location/ " \
+      --bind=enter:accept-non-empty \
+      --header='Enter open   .. back   Esc quit' 2>/dev/null |
+      { IFS= read -r -d '' selected && exit 1; printf '%s.' "$selected"; }); then
+    for i in "${!rows[@]}"; do
+      if [[ $choice == "${rows[i]}"$'\n.' ]]; then
+        dir=${paths[i]}
+        continue 2
+      fi
+    done
+    die 'invalid selection'
+  else
+    [[ $? == 130 ]] && exit "$status"
+    die 'fzf failed; use --list'
+  fi
+done

@@ -1,0 +1,216 @@
+#!/usr/bin/python3 -I
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+
+
+sys.dont_write_bytecode = True
+base = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+lib = os.path.join(base, "lib")
+sys.path.insert(0, lib)
+
+USAGE = "Usage: devjunk [--list] [-r|--root NAME]"
+
+
+def help_text(roots):
+    return rf"""{USAGE}
+Read-only audit of node_modules, target, .next, dist and build directories.
+Names are heuristics, not proof that files are disposable or space reclaimable.
+  -r, --root NAME  Scan one root: {", ".join(roots)}.
+  --list           Print allocated KiB<TAB>label/path, largest first.
+  -h, --help       Show this help.
+Listing is automatic if stdin or stdout is not a terminal.
+In fzf, Enter prints the escaped label/path. Esc or Ctrl-C quits.
+Paths escape backslash as \\, tab as \t, LF as \n, CR as \r and other
+non-printable or non-ASCII bytes as \xhh (lowercase hex).
+Override a root with an absolute path, e.g. DEVJUNK_PROJECTS_ROOT.
+Sizes include whole artifacts. Shared blocks can inflate totals. Hard links
+count once per batch of up to 64 paths (first path charged), but may repeat
+across batches. Limits: 120s, depth 32, 1,000,000 entries, 4,096 artifacts.
+Errors exit 1; invalid arguments exit 2.
+""".encode("ascii")
+
+
+def parse_args(args, roots):
+    listing = False
+    label = None
+    while args:
+        option = args.pop(0)
+        if option == "--list" and not listing:
+            listing = True
+        elif option in ("-r", "--root") and label is None and args:
+            label = args.pop(0)
+            if label not in roots:
+                raise ValueError
+        else:
+            raise ValueError
+    return listing, label
+
+
+def sanitize_environment():
+    env = os.environ
+    env["PATH"] = os.pathsep.join(
+        entry for entry in env.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)
+    )
+    if not env["PATH"]:
+        sys.exit("devjunk: PATH needs an absolute tool directory")
+    for name in list(env):
+        if name.startswith(("FZF_", "BASH_FUNC_")) or name in (
+            "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "CDPATH",
+        ):
+            del env[name]
+    env["SHELL"] = "/bin/bash"
+
+
+# An OSError could be mistaken for a recoverable bdu failure.
+class _AuditDeadline(Exception):
+    pass
+
+
+def audit_expired(signum, frame):
+    raise _AuditDeadline
+
+
+def terminate(signum, frame):
+    # Unwind subprocess.run so the active scanner is killed and reaped.
+    raise SystemExit(128 + signum)
+
+
+def audit(label):
+    import devjunk_scan
+    import devjunk_usage
+
+    previous = signal.signal(signal.SIGALRM, audit_expired)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+    signal.alarm(120)
+    try:
+        failure = "devjunk: scan failed; check roots, permissions and scan limits"
+        artifacts = devjunk_scan.discover(label)
+        if not artifacts:
+            return []
+        failure = "devjunk: sizing failed; check directory access and du availability"
+        sizes = devjunk_usage.measure(artifacts)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        sys.exit(failure)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+    rows = [(size, artifact.path) for artifact, size in zip(artifacts, sizes, strict=True)]
+    return sorted(rows, key=lambda row: (-row[0], row[1]))
+
+
+ESCAPES = [
+    bytes([byte]) if 0x20 <= byte <= 0x7e else f"\\x{byte:02x}".encode()
+    for byte in range(256)
+]
+ESCAPES[9], ESCAPES[10], ESCAPES[13], ESCAPES[92] = b"\\t", b"\\n", b"\\r", b"\\\\"
+
+
+def escape_path(path):
+    return b"".join(ESCAPES[byte] for byte in path)
+
+
+def human_size(kib):
+    if kib == 0:
+        return "0", "B"
+    if kib < 1024:
+        return str(kib), "KiB"
+    scale = 1
+    for unit in ("MiB", "GiB", "TiB", "PiB", "EiB", "ZiB"):
+        scale *= 1024
+        tenths = (kib * 10 + scale // 2) // scale
+        if tenths < 10240:
+            break
+    return f"{tenths // 10}.{tenths % 10}", unit
+
+
+def pick(rows):
+    fzf = shutil.which("fzf")
+    if not fzf or not os.path.isabs(fzf):
+        sys.exit("devjunk: fzf required; use --list")
+
+    records = {}
+    for size, path in rows:
+        value, unit = human_size(size)
+        escaped = escape_path(path)
+        records[f"{value:>6} {unit:<3}  ".encode() + escaped + b"\n"] = escaped
+
+    value, unit = human_size(sum(size for size, _ in rows))
+    args = [
+        "/bin/bash", "-p", "-c", 'source "$1" && shift && styled_fzf "$@"',
+        "devjunk", os.path.join(lib, "styled-fzf.sh"), fzf,
+        "--tall", "--no-sort", "--bind=enter:accept-non-empty",
+        f"--prompt=Generated artifacts   {value} {unit} > ",
+        "--header=Enter print   Esc quit",
+    ]
+    result = subprocess.run(args, input=b"".join(records), stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    if result.returncode in (130, -signal.SIGINT):
+        return None
+    if result.returncode or result.stdout not in records:
+        sys.exit("devjunk: fzf failed or returned an invalid selection; use --list")
+    return records[result.stdout] + b"\n"
+
+
+def write_output(output):
+    try:
+        sys.stdout.buffer.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        # Python flushes stdout again at shutdown.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        if not isinstance(error, BrokenPipeError):
+            sys.exit("devjunk: could not write output")
+    return 0
+
+
+def main(args):
+    # Keep pinned directory descriptors out of the standard stream slots.
+    if sys.stdout is None:
+        sys.exit("devjunk: stdout is closed")
+    if sys.stdin is None:
+        sys.stdin = open(os.devnull, "r")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
+
+    from devjunk_scan import ROOTS
+
+    if args in (["-h"], ["--help"]):
+        return write_output(help_text(ROOTS))
+    try:
+        listing, label = parse_args(args, ROOTS)
+    except ValueError:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    sanitize_environment()
+    rows = audit(label)
+    if not rows:
+        return 0
+    if listing or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        output = b"".join(
+            f"{size}\t".encode() + escape_path(path) + b"\n" for size, path in rows
+        )
+    else:
+        output = pick(rows)
+        if output is None:
+            return 0
+    return write_output(output)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except _AuditDeadline:
+        sys.exit("devjunk: audit timed out after 120 seconds")
+    except (ImportError, OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        sys.exit("devjunk: operation failed; check installation and required tools")
