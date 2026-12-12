@@ -1,0 +1,151 @@
+#!/usr/bin/python3 -I
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+
+
+sys.dont_write_bytecode = True
+base = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(base, "lib"))
+
+USAGE = "Usage: devfind [--list] [-c|--content] [-r|--root NAME] [--] QUERY"
+
+
+def parse_args(args, roots):
+    listing = content = False
+    label = None
+    while args and args[0].startswith("-"):
+        option = args.pop(0)
+        if option == "--":
+            break
+        if option == "--list" and not listing:
+            listing = True
+        elif option in ("-c", "--content") and not content:
+            content = True
+        elif option in ("-r", "--root") and label is None and args:
+            label = args.pop(0)
+            if label not in roots:
+                raise ValueError
+        else:
+            raise ValueError
+
+    if len(args) != 1 or not args[0]:
+        raise ValueError
+    query = args[0]
+    if content and ("\r" in query or "\n" in query):
+        raise ValueError
+    if len(query.encode("utf-8") if content else os.fsencode(query)) > 1024:
+        raise ValueError
+    return listing, content, label, query
+
+
+def sanitize_environment():
+    env = os.environ
+    env["PATH"] = os.pathsep.join(
+        entry for entry in env.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)
+    )
+    if not env["PATH"]:
+        raise OSError
+    for name in list(env):
+        if name.startswith(("FZF_", "BASH_FUNC_")) or name in (
+            "BASH_ENV", "BASHOPTS", "SHELLOPTS", "ENV", "CDPATH", "RIPGREP_CONFIG_PATH",
+        ):
+            del env[name]
+
+
+def display_char(char):
+    if char == "\\":
+        return "\\\\"
+    if char.isprintable():
+        return char
+    if "\udc80" <= char <= "\udcff":
+        return f"\\x{ord(char) - 0xdc00:02x}"
+    if "\x80" <= char <= "\xff":
+        return f"\\u{ord(char):04x}"
+    return ascii(char)[1:-1]
+
+
+def display_row(hit):
+    relative = "".join(map(display_char, hit.relative))
+    suffix = f":{hit.line}" if hit.line else ""
+    return f"[{hit.label}] {relative}{suffix}"
+
+
+# TimeoutError is an OSError, which the optional matcher can recover from.
+class _SearchDeadline(Exception):
+    pass
+
+
+def search_expired(signum, frame):
+    raise _SearchDeadline
+
+
+def main(args):
+    from devfind_search import ROOTS, recheck, search
+
+    if args in (["-h"], ["--help"]):
+        print(USAGE)
+        print("Find up to 200 case-sensitive literal basename matches, in root and path order.")
+        print("  -c, --content    Match UTF-8 text lines instead; show line numbers.")
+        print("  -r, --root NAME  Search one root: " + ", ".join(ROOTS) + ".")
+        print("  --list           Print rows only. Automatic if stdin or stdout is not a terminal.")
+        print("QUERY must be 1-1024 bytes; use -- before a leading dash. Content queries are single-line.")
+        print("Override a root with an absolute path, e.g. DEVFIND_PROJECTS_ROOT.")
+        print("Requires fd and rg. Limits: 30s total, depth 32, 1 MiB/file, 128 MiB/root,")
+        print("100,000 files per tool per root.")
+        print("Enter opens the selection in nvim. Esc or Ctrl-C quits.")
+        print("Errors exit 1; invalid arguments exit 2.")
+        return 0
+    try:
+        listing, content, label, query = parse_args(args, ROOTS)
+    except ValueError:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    sanitize_environment()
+    previous = signal.signal(signal.SIGALRM, search_expired)
+    signal.alarm(30)
+    try:
+        hits = search(query, content, label)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+    if not hits:
+        return 0
+    rows = [display_row(hit) for hit in hits]
+    if listing or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        try:
+            sys.stdout.buffer.write(("\n".join(rows) + "\n").encode("utf-8"))
+            sys.stdout.flush()
+        except BrokenPipeError:
+            # Python flushes stdout again at shutdown.
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+        return 0
+
+    from devfind_picker import pick
+
+    hit = pick(hits, rows)
+    if hit is None:
+        return 0
+    editor = shutil.which("nvim")
+    if not editor or not os.path.isabs(editor):
+        sys.exit("devfind: nvim required; use --list")
+    position = [f"+{hit.line}"] if hit.line else []
+    path, _ = recheck(hit)
+    os.execv(editor, [editor, *position, "--", path])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except _SearchDeadline:
+        sys.exit("devfind: search timed out")
+    except (ImportError, OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        sys.exit("devfind: operation failed; check roots, search limits, and required tools (fd, rg)")

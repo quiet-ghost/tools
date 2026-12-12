@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: recent [--list] [WINDOW] [ROOT]' \
+    'Find up to 200 recently modified files, newest first.' \
+    'WINDOW: 1-999 followed by m, h or d (default: 24h). ROOT defaults to .' \
+    'In fzf: Enter opens the file in nvim; Esc or Ctrl-C quits.' \
+    '--list prints shell-escaped paths relative to ROOT.' \
+    'Non-terminal input or output implies --list.' \
+    'Errors exit 1; invalid arguments exit 2.'
+}
+
+die() {
+  printf 'recent: %s\n' "$1" >&2
+  exit 1
+}
+
+unset CDPATH FZF_DEFAULT_OPTS FZF_DEFAULT_OPTS_FILE FZF_DEFAULT_COMMAND
+shopt -u nocasematch
+
+interactive=false
+case "$#:${1-}" in
+  1:-h|1:--help) usage; exit 0 ;;
+  1:--list|2:--list|3:--list) shift ;;
+  *) if [[ -t 0 && -t 1 ]]; then interactive=true; fi ;;
+esac
+window=${1-24h}
+root=${2-.}
+if (( $# > 2 )) || [[ ! $window =~ ^[123456789][0123456789]{0,2}[mhd]$ ]]; then
+  usage >&2
+  exit 2
+fi
+
+[[ ${HOME:-} == /* ]] || die 'missing home directory'
+lib=${BASH_SOURCE[0]%/*}/../lib
+if [[ ! -f $lib/recent-files.py ]]; then
+  lib=$HOME/.local/lib
+fi
+[[ -f $lib/recent-files.py ]] || die 'missing recent-files.py'
+
+# Do not resolve scanners or editor commands from a relative PATH entry.
+search_path=${PATH-}
+PATH=
+while [[ -n $search_path ]]; do
+  entry=${search_path%%:*}
+  if [[ $entry == /* ]]; then PATH+=${PATH:+:}$entry; fi
+  [[ $search_path == *:* ]] || break
+  search_path=${search_path#*:}
+done
+
+resolve_tool() {
+  local path
+  path=$(type -P "$1") || return 1
+  [[ $path == /* && -f $path && -x $path ]] || return 1
+  printf '%s' "$path"
+}
+
+python=$(resolve_tool python3) || die 'python3 required'
+if $interactive; then
+  trap 'exit 0' INT
+fi
+
+# mapfile alone cannot distinguish a failed scan from an empty result.
+mapfile -d '' -t paths < <("$python" -I "$lib/recent-files.py" "$window" "$root" 2>/dev/null)
+pid=$!
+wait "$pid" || die 'file scan failed; check ROOT and fd, or narrow the time window'
+(( ${#paths[@]} >= 1 && ${#paths[@]} <= 201 )) || die 'invalid scan result'
+scan_root=${paths[0]}
+[[ $scan_root == /*/* ]] || die 'invalid scan root'
+unset 'paths[0]'
+(( ${#paths[@]} )) || exit 0
+
+rows=()
+for i in "${!paths[@]}"; do
+  case "/${paths[i]}/" in
+    *//*|*/./*|*/../*) die 'invalid scan path' ;;
+  esac
+  LC_ALL=C printf -v 'rows[i]' '%q' "${paths[i]}"
+done
+if ! $interactive; then
+  printf '%s\n' "${rows[@]}"
+  exit 0
+fi
+
+recheck_file() {
+  local rest=${1#/} path=
+  while [[ -n $rest ]]; do
+    path+=/${rest%%/*}
+    [[ ! -L $path ]] || return 1
+    [[ $rest == */* ]] || break
+    rest=${rest#*/}
+  done
+  [[ -f $1 ]]
+}
+
+# shellcheck source=../lib/styled-fzf.sh
+source "$lib/styled-fzf.sh" 2>/dev/null || die 'missing styled-fzf.sh'
+fzf=$(resolve_tool fzf) || die 'fzf required; use --list'
+# Preserve the final newline and reject NULs so only one exact row can match.
+if choice=$(printf '%s\n' "${rows[@]}" | styled_fzf "$fzf" --no-sort --prompt="recent $window> " \
+    --bind=enter:accept-non-empty \
+    --header='Enter: open in nvim | Esc/Ctrl-C: quit' 2>/dev/null |
+    { IFS= read -r -d '' selected && exit 1; printf '%s.' "$selected"; }); then
+  for i in "${!rows[@]}"; do
+    if [[ $choice == "${rows[i]}"$'\n.' ]]; then
+      nvim=$(resolve_tool nvim) || die 'nvim required; use --list'
+      file=$scan_root/${paths[i]}
+      shopt -s execfail
+      recheck_file "$file" || die 'file no longer safe to open'
+      exec "$nvim" -- "$file" || die 'could not start nvim'
+    fi
+  done
+  die 'invalid selection'
+else
+  [[ $? == 130 ]] && exit 0
+  die 'fzf failed; use --list'
+fi
