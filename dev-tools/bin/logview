@@ -1,0 +1,182 @@
+#!/usr/bin/python3 -I
+"""List or browse a bounded snapshot of redacted JSON log events."""
+
+import os
+import stat
+import sys
+
+
+sys.dont_write_bytecode = True
+base = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(base, "lib"))
+
+USAGE = "Usage: logview [--list] [--level LEVEL] [--filter TEXT] [--] [FILE|-]"
+HELP = """Read one UTF-8 JSON object per nonblank line from a regular file or
+blocking stdin (pipe input and omit FILE or use -). The final component of
+FILE cannot be a symlink. Use -- before a dash filename.
+Reads the whole input before showing matches; no live tail.
+
+  --list         Print line number, timestamp, level and message in input order.
+                 Automatic without a terminal on stdout or a controlling terminal.
+  --level LEVEL  Match the entire severity, ignoring case. Surrounding whitespace
+                 is trimmed from the event severity, not from LEVEL.
+  --filter TEXT  Match a literal substring of any one key or scalar, ignoring case.
+  -h, --help     Show this help.
+
+Filters combine with AND and search redacted data before clipping. Each may
+appear once and takes 1-1024 UTF-8 bytes. Values cannot equal -- or a logview
+flag. Avoid secrets in command arguments.
+
+  logview --level warn example.jsonl
+  printf '%s\\n' '{"level":"info","msg":"ready"}' | logview --list --filter ready
+
+Enter inspects an event in jsonview. Ctrl-B goes back; Esc/Ctrl-C cancels.
+Leaving jsonview returns to event selection without retaining the fuzzy query.
+In jsonview only, Ctrl-Y copies redacted JSON and Ctrl-P copies a path via
+wl-copy, then returns to the list. Nothing is copied automatically.
+Redaction can miss secrets or hide harmless data. Use sanitized input;
+clipboard managers may retain copies.
+
+Limits: 8 MiB total, 64 KiB per line including line endings, 10,000 events
+before filtering. Each object: depth 64 (root 0), 50,000 values including root.
+Invalid JSON, duplicate keys and unsafe keys stop the entire listing.
+Requires Linux and Python 3.10+. Browsing needs Bash, fzf, /proc and memfd.
+Preview at 64 columns and 20 rows or larger; bjq, jq and bat are optional.
+Exit status: 0 success, no matches or cancellation, 1 data or tool error,
+2 usage error."""
+
+
+def parse_args(args):
+    """Reject ambiguous options without echoing filenames or filter values."""
+    listing = False
+    filters = {}
+    while args and args[0].startswith("-") and args[0] != "-":
+        option = args.pop(0)
+        if option == "--":
+            break
+        if option == "--list" and not listing:
+            listing = True
+        elif option in ("--level", "--filter") and option not in filters and args:
+            value = args.pop(0)
+            if value in ("--", "--list", "--filter", "--level", "--help", "-h"):
+                raise ValueError
+            if not value or len(value.encode("utf-8")) > 1024:
+                raise ValueError
+            filters[option] = value
+        else:
+            raise ValueError
+    if len(args) > 1 or (args and not args[0]):
+        raise ValueError
+    path = args[0] if args else "-"
+    if path == "-" and os.isatty(0):
+        raise ValueError
+    return listing, filters.get("--level"), filters.get("--filter"), path
+
+
+def read_input(path, level, text):
+    """Read all matching log events without blocking on a named pipe."""
+    from logview_data import read_events
+
+    if path == "-":
+        if sys.stdin is None:
+            raise OSError
+        # A nonblocking read can look like EOF while the writer is still open.
+        if not os.get_blocking(sys.stdin.fileno()):
+            sys.exit("logview: use blocking stdin or a regular file")
+        return read_events(sys.stdin.buffer, level, text)
+
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise OSError
+    # The leaf can be swapped for a FIFO or symlink after lstat.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError
+        return read_events(stream, level, text)
+
+
+def has_terminal():
+    """Allow interactive browsing with piped stdin only if /dev/tty works."""
+    if not os.isatty(1):
+        return False
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        return os.isatty(fd)
+    finally:
+        os.close(fd)
+
+
+def sanitize_environment():
+    """Keep shell startup hooks and user tool defaults out of both pickers."""
+    env = os.environ
+    # Empty PATH entries search the working directory.
+    env["PATH"] = os.pathsep.join(
+        entry for entry in env.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)
+    ) or os.devnull
+    env["SHELL"] = "/bin/bash"
+    prefixes = ("FZF_", "BAT_", "BASH_", "JQ_", "BJQ_", "LOGVIEW_", "JSONVIEW_")
+    for name in list(env):
+        if name.startswith(prefixes) or name in (
+            "BASHOPTS", "SHELLOPTS", "ENV", "CDPATH", "GLOBIGNORE", "PAGER",
+        ):
+            del env[name]
+
+
+def main(args):
+    """Validate the full log before writing rows or starting interactive tools."""
+    if args in (["-h"], ["--help"]):
+        print(USAGE)
+        print(HELP)
+        return 0
+    try:
+        listing, level, text, path = parse_args(args)
+    except ValueError:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    from logview_data import LogError
+
+    try:
+        events = read_input(path, level, text)
+    except LogError as error:
+        sys.exit(f"logview: {error}")
+    except OSError:
+        sys.exit("logview: cannot read input; use a regular file or piped stdin")
+
+    if not events:
+        return 0
+    if listing or not has_terminal():
+        for event in events:
+            sys.stdout.buffer.write((event.row() + "\n").encode("utf-8"))
+        return 0
+
+    sanitize_environment()
+    from logview_picker import browse_events
+
+    browse_events(events)
+    return 0
+
+
+def discard_stdout():
+    """Prevent a second failed flush of buffered rows during shutdown."""
+    if sys.stdout is not None:
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+
+
+if __name__ == "__main__":
+    try:
+        if sys.stdout is None:
+            raise OSError
+        status = main(sys.argv[1:])
+        sys.stdout.flush()
+        sys.exit(status)
+    except (BrokenPipeError, KeyboardInterrupt):
+        discard_stdout()
+        sys.exit(0)
+    except Exception:
+        discard_stdout()
+        sys.exit("logview: operation failed; check input and required tools")
