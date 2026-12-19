@@ -1,0 +1,154 @@
+#!/usr/bin/python3 -I
+
+import os
+import signal
+import subprocess
+import sys
+
+
+sys.dont_write_bytecode = True
+base = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(base, "lib"))
+
+USAGE = "Usage: devsize [--list] [DIR]"
+HELP = rf"""{USAGE}
+Browse allocated space in one directory, largest first. Read-only.
+  DIR        Start here (default: .). Use -- before a leading dash.
+  --list     Print allocated KiB<TAB>escaped name, with / on directories.
+  -h, --help Show this help.
+Listing is automatic if stdin or stdout is not a terminal.
+In fzf, Enter descends into a directory (D), .. goes back, files (F) stay
+in place. Esc or Ctrl-C quits. Names escape \ as \\, tab as \t, LF as \n,
+CR as \r and other non-printable or non-ASCII bytes as \xhh.
+Choose a narrow directory, not a home or system root. No .. components
+or symlinks. Hidden and sensitive names are skipped in each view, but
+directory sizes include their contents. Hard links count per name;
+shared blocks do not imply reclaimable space.
+Limits per view: 10,000 direct entries including skipped names, 120 seconds.
+Errors exit 1; invalid arguments exit 2.
+""".encode("ascii")
+
+
+def parse_args(args):
+    listing = args[:1] == ["--list"]
+    if listing:
+        args = args[1:]
+    if not args:
+        return listing, "."
+    if args[0] == "--":
+        args = args[1:]
+    elif args[0].startswith("-"):
+        raise ValueError
+    if len(args) != 1 or not args[0]:
+        raise ValueError
+    return listing, args[0]
+
+
+# An OSError could be mistaken for a recoverable bdu failure.
+class _ScanDeadline(Exception):
+    pass
+
+
+def scan_expired(signum, frame):
+    raise _ScanDeadline
+
+
+def terminate(signum, frame):
+    # Unwind subprocess.run so the active scanner is killed and reaped.
+    raise SystemExit(128 + signum)
+
+
+def display_name(entry):
+    return disk_picker.escape_path(entry.name) + (b"/" if entry.is_dir else b"")
+
+
+def pick_entry(root, trail, rows):
+    """Update the trail only on navigation, reusing the view on file selection."""
+    records = {b"..\n": None} if trail else {}
+    for entry in rows:
+        value, unit = disk_picker.human_size(entry.kib)
+        kind = "D" if entry.is_dir else "F"
+        prefix = f"{value:>6} {unit:<3}  {kind} ".encode()
+        records[prefix + display_name(entry) + b"\n"] = entry
+
+    location = b"/".join([root.name, *(entry.name for entry in trail)])
+    path = disk_picker.escape_path(location).decode("ascii")
+    while True:
+        width, height = os.get_terminal_size()
+        compact = width < 50 or height < 12
+        limit = max(4, width // 2)
+        prompt = (path if len(path) <= limit else "..." + path[-(limit - 3):]) + "/ "
+        header = "Enter dir   .. back   Esc quit"
+        if width < 34:
+            header = "Enter dir  .. up  Esc" if width >= 25 else "Enter .. Esc"
+        if width < 15:
+            header = "Esc"
+        key = disk_picker.pick_record("devsize", records, prompt, header, compact=compact)
+        if key is None:
+            return False
+        entry = records[key]
+        if entry is None:
+            trail.pop()
+        elif entry.is_dir:
+            trail.append(entry)
+        else:
+            continue
+        return True
+
+
+def main(args):
+    # Keep pinned directory descriptors out of the standard stream slots.
+    if sys.stdout is None:
+        sys.exit("devsize: stdout is closed")
+    if sys.stdin is None:
+        sys.stdin = open(os.devnull, "r")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w")
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
+
+    if args in (["-h"], ["--help"]):
+        return disk_picker.write_output("devsize", HELP)
+    try:
+        listing, directory = parse_args(args)
+    except ValueError:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    import devsize_scan
+
+    disk_picker.sanitize_environment("devsize")
+    listing = listing or not (sys.stdin.isatty() and sys.stdout.isatty())
+    signal.signal(signal.SIGALRM, scan_expired)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+    signal.alarm(120)
+    with devsize_scan.open_root(directory) as root:
+        trail = []
+        while True:
+            try:
+                rows = devsize_scan.scan(root, trail)
+            finally:
+                signal.alarm(0)
+            if not rows and not trail:
+                return 0
+            if listing:
+                output = b"".join(
+                    f"{entry.kib}\t".encode() + display_name(entry) + b"\n" for entry in rows
+                )
+                return disk_picker.write_output("devsize", output)
+            if not pick_entry(root, trail, rows):
+                return 0
+            signal.alarm(120)
+
+
+if __name__ == "__main__":
+    try:
+        import disk_picker
+
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except _ScanDeadline:
+        sys.exit("devsize: scan timed out after 120 seconds")
+    except (ImportError, OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        sys.exit("devsize: operation failed; check directory, permissions, scan limits and tools")

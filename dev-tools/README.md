@@ -49,6 +49,60 @@ The root must be an existing, readable, searchable absolute directory after
 its direct children, `$HOME` and its ancestors, `$HOME/dev`, and anything
 under `/proc`, `/sys` or `/dev`.
 
+## Devsize
+
+`devsize [--list] [DIR]` browses allocated space one directory at a time.
+It defaults to `.` and doesn't depend on Git or `WT_ROOT`. Use `-- DIR`
+for a literal directory name starting with `-`, or `-h` / `--help` alone
+for usage. Browsing is read-only: no previews, editor or deletion.
+
+Preview both modes from the repository root using only a temporary tree.
+The sample remains at `$sample` after you quit:
+
+```bash
+sample=$(mktemp -d /tmp/devsize.XXXXXXXX) &&
+  mkdir -p "$sample/app/dist" "$sample/empty" &&
+  printf '%8192s' sample > "$sample/app/dist/bundle.js" &&
+  printf 'example\n' > "$sample/notes.txt" &&
+  ./dev-tools/bin/devsize --list "$sample" &&
+  ./dev-tools/bin/devsize "$sample"
+```
+
+The picker shows human-readable sizes. Press Enter on a directory (`D`)
+to descend or on `..` to go back. Enter on a file (`F`) stays in the
+same view. Esc or Ctrl-C quits. An empty root exits quietly; an empty
+subdirectory offers only `..`.
+
+`--list` (automatic if stdin or stdout isn't a terminal) prints one line
+per visible child: allocated KiB, a tab and the basename escaped as in
+[Devjunk](#devjunk), with `/` appended only to directories. No header or
+total. Both modes sort largest first, breaking ties by ascending raw
+basename bytes.
+
+Use a narrow relative or absolute directory. `.` components are allowed;
+`..`, symlinks, hidden names and Devfind's sensitive names are not.
+Devsize refuses `/`, its direct children, `$HOME` and its ancestors,
+`$HOME/dev` (even after resolving links), `/home/USER`, `/tmp/opencode`
+itself and the system trees rooted at
+`/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/root`,
+`/run`, `/sbin`, `/sys`, `/usr` and `/var`.
+
+Only regular files and real directories get rows. Hidden and sensitive
+names are skipped. Directory sizes include the whole subtree, even
+hidden, sensitive and ignored entries and symlink blocks, so visible
+rows need not add up to the parent size. Scans read no file contents or
+ignore rules, never follow symlinks and skip other device IDs. Same-device
+bind mounts can count. Hard links count per name, and blocks can be shared:
+sizes don't predict reclaimable space.
+
+Requires Linux with `/proc` and memfd, Python 3.10+ at `/usr/bin/python3`
+and GNU `du`; the picker also needs Bash and `fzf`. Directory sizing tries
+optional `bdu` 0.1.1 first, falling back to `du` on failure or invalid output.
+Each scan allows 120 seconds and 10,000 direct entries, including skipped
+ones. Scan errors and limit violations produce no partial rows. Exit status
+is 0 for success, no rows or cancellation, 1 for operational errors and
+2 for invalid usage.
+
 ## Recent files
 
 `recent [--list] [WINDOW] [ROOT]` finds regular files modified within the
@@ -91,6 +145,103 @@ If a scan fails, times out after 15 seconds, or returns inconsistent data,
 was `bfd`. More than 10,000 raw matches is an error. Exit status is 0 on
 success, no matches or cancellation, 1 on operational errors, and 2 on
 invalid arguments.
+
+## Jsonview
+
+`jsonview [--list] [--] [FILE|-]` reads one UTF-8 JSON document from a
+local regular file or piped stdin (omit the file or use `-`). It never
+fetches URLs. Limits: 1 MiB, depth 64 (root is 0) and 50,000 values
+including the root. Duplicate keys, unpaired surrogates, `NaN` and
+`Infinity` are errors. Number spelling is preserved.
+
+Try a synthetic document from the repository root. The temporary file
+remains at `$sample`:
+
+```bash
+sample=$(mktemp) &&
+  printf '%s\n' '{"users":[{"name":"Ada","token":"example"}]}' > "$sample" &&
+  ./dev-tools/bin/jsonview --list "$sample" &&
+  ./dev-tools/bin/jsonview < "$sample"
+```
+
+The picker shows the current value and its direct children. Enter opens
+a child, Ctrl-B goes back (quits at the root), and Esc/Ctrl-C cancels.
+Ctrl-Y copies compact JSON, including quotes on strings; Ctrl-P copies
+the full path, e.g. `$["users"][0]["a.b"]`. Both require `wl-copy` and
+exit after copying. Nothing is copied automatically.
+
+`--list` runs without subprocesses. It's automatic if stdout isn't a
+terminal or there's no controlling terminal. Piped input alone still
+allows browsing. Each row is `PATH<TAB>SUMMARY`, root first, then
+depth-first in input order. Fields are clipped to 160 characters.
+After 200 rows, `... (truncated)` indicates more values.
+
+Requires Linux and Python 3.10+ at `/usr/bin/python3`. The picker needs
+Bash, `fzf`, `/proc` and memfd. At 64 columns by 20 rows or larger,
+previews show up to 60 lines of 512 characters each. For values up to
+64 KiB, formatting tries `bjq` then `jq`; larger values or failed checks
+use compact JSON. Optional `bat` adds highlighting. Tested with `fzf`
+0.75.0, `bjq` 0.1.1 and `jq` 1.8.2.
+
+Before display or copying, Jsonview replaces sensitive fields (including
+whole subtrees) and credential-like strings with `"[REDACTED]"`. It may
+reject keys that expose credentials. These checks can miss secrets or
+hide harmless data. Use sanitized input; clipboard managers may keep copies.
+
+## Logview
+
+`logview [--list] [--level LEVEL] [--filter TEXT] [--] [FILE|-]` reads one
+UTF-8 JSON object per nonblank line (JSONL). Give a regular file (the
+final path component can't be a symlink) or pipe finite input to stdin
+(omit the file or use `-`). Logview rejects nonblocking stdin to avoid
+partial results. It reads to EOF, not as a live tail. Use `--` before
+a filename starting with a dash.
+
+Try a synthetic file and a piped picker preview from the repository root.
+The temporary file remains at `$sample`:
+
+```bash
+sample=$(mktemp) &&
+  printf '%s\n' '{"level":"WARN","msg":"Retry scheduled"}' > "$sample" &&
+  ./dev-tools/bin/logview --list --level warn --filter retry "$sample"
+printf '%s\n' '{"ts":42,"level":"info","msg":"Ready"}' | ./dev-tools/bin/logview
+```
+
+`--level` matches the exact severity. Logview trims surrounding whitespace
+from the event's severity before matching and display. `--filter` matches
+a literal substring of any one decoded key or scalar value, including nested
+values and numbers as written. Both are case-insensitive, apply together
+after redaction but before clipping, and accept one nonempty argument
+each (up to 1,024 UTF-8 bytes). Neither value can be an option name or `--`.
+
+`--list` prints matching rows in source order without a header: physical
+line number, timestamp, uppercase severity and message. Fields use the
+first nonblank scalar in `time`/`timestamp`/`@timestamp`/`ts`,
+`level`/`severity` and `message`/`msg`/`event`, respectively. Missing
+timestamps and levels show `-`; missing messages show clipped redacted
+JSON. Logview clips timestamps, levels and messages to 24, 8 and 160
+characters respectively, marking truncation with `...`. No matches means
+no output.
+
+Logview shares [Jsonview](#jsonview)'s dependencies, preview tools and
+automatic list mode. In the picker, Enter opens the event in Jsonview.
+Ctrl-B goes up, returning to the list at the root. Esc or copying with
+Ctrl-Y (JSON) or Ctrl-P (path) also returns to the list. The picker
+restores the selected position, not the fuzzy query. Esc or Ctrl-C at
+the list quits. Below 72 columns the picker omits timestamps.
+
+Limits before filtering: 8 MiB total, 64 KiB per physical line including
+line endings, and 10,000 nonblank records. Jsonview's strict parsing,
+depth and value limits apply per object. Invalid or oversized input
+fails without partial results. Exit status is 0 for success, no matches
+or cancellation, 1 for data or tool errors and 2 for invalid usage.
+
+Use sanitized logs. Beyond Jsonview's checks, Logview masks credential-like
+messages, URLs with query assignments, structured headers (maps and arrays),
+structured queries and sensitive request parameters.
+It may reject risky keys. Redaction can miss secrets or hide harmless data.
+Filter arguments may appear in shell history and process listings;
+clipboard managers may retain copies.
 
 ## Devfind
 
@@ -223,16 +374,20 @@ for invalid usage.
 
 ## Shared picker
 
-`wdu`, `recent`, `devfind` and `devjunk` use `lib/styled-fzf.sh` for a
-reverse-layout `fzf` picker with a rounded border and a shared color scheme.
-`wdu` and `devjunk` use taller pickers than `recent`. `devfind` uses 80%
-of the terminal height, or full height without a border below 12 rows.
-The count shares the prompt line to leave room in small terminals. `wdu`,
-`recent` and `devjunk` run no previews or focus commands. All four ignore
-`FZF_DEFAULT_OPTS`, `FZF_DEFAULT_OPTS_FILE` and `FZF_DEFAULT_COMMAND`.
+`wdu`, `devsize`, `recent`, `jsonview`, `logview`, `devfind` and `devjunk`
+use `lib/styled-fzf.sh` for a reverse-layout `fzf` picker with a rounded
+border and shared colors. All ignore `FZF_DEFAULT_OPTS`,
+`FZF_DEFAULT_OPTS_FILE` and `FZF_DEFAULT_COMMAND`.
 
-Use a recent `fzf`. Version 0.75.0 was verified with all four pickers,
-not established as the minimum. On older builds, you may need `--list`.
+`wdu`, `devsize` and `devjunk` use taller pickers than `recent`. `devfind`
+uses 80% of the terminal height, or full height without a border below 12
+rows. The count normally shares the prompt line. Below 50 columns or 12
+rows, `devsize` uses full height without a border, padding or count.
+`devfind`, `jsonview` and `logview` offer previews. `wdu`, `devsize`,
+`recent` and `devjunk` run no previews or focus commands.
+
+Use a recent `fzf`. Version 0.75.0 was tested, not established as the
+minimum. On older builds, you may need `--list`.
 
 ## Tests
 
@@ -241,14 +396,20 @@ Use Linux with `/proc` and memfd, Bash, GNU coreutils, `grep`, `diff`, `cmp`,
 util-linux `script` and a recent Git supporting `git worktree add --orphan`.
 The Python tests need Python 3.11+ for `termios.tcsetwinsize`. The fixtures
 expect `python3`, `bash`, `sh`, `fd`, `rg` and GNU `du` under `/usr/bin`.
-The tests use stand-ins for `fzf` and `nvim` and compare fixture sizes
-with real `bdu` when a compatible version is available. `tests/wl.sh`
-uses `/tmp` regardless of `TMPDIR`.
+The tests use stand-ins for `nvim`, `wl-copy` and `fzf`, except for one
+isolated Logview PTY test that runs real `/usr/bin/fzf` when installed.
+Size tests compare fixtures with real `bdu` when a compatible version is
+available. `tests/wl.sh` uses `/tmp` regardless of `TMPDIR`. For
+`tests/devsize.py`, set `TMPDIR=/tmp` if the default temp path is hidden,
+symlinked or otherwise disallowed.
 
 ```bash
 bash dev-tools/tests/wl.sh
 bash dev-tools/tests/wdu.sh
+dev-tools/tests/devsize.py
 bash dev-tools/tests/recent.sh
+dev-tools/tests/jsonview.py
+dev-tools/tests/logview.py
 dev-tools/tests/devfind.py
 dev-tools/tests/devjunk.py
 ```

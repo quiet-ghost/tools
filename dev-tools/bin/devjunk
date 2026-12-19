@@ -1,7 +1,6 @@
 #!/usr/bin/python3 -I
 
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -50,21 +49,6 @@ def parse_args(args, roots):
     return listing, label
 
 
-def sanitize_environment():
-    env = os.environ
-    env["PATH"] = os.pathsep.join(
-        entry for entry in env.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)
-    )
-    if not env["PATH"]:
-        sys.exit("devjunk: PATH needs an absolute tool directory")
-    for name in list(env):
-        if name.startswith(("FZF_", "BASH_FUNC_")) or name in (
-            "BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "CDPATH",
-        ):
-            del env[name]
-    env["SHELL"] = "/bin/bash"
-
-
 # An OSError could be mistaken for a recoverable bdu failure.
 class _AuditDeadline(Exception):
     pass
@@ -103,35 +87,8 @@ def audit(label):
     return sorted(rows, key=lambda row: (-row[0], row[1]))
 
 
-ESCAPES = [
-    bytes([byte]) if 0x20 <= byte <= 0x7e else f"\\x{byte:02x}".encode()
-    for byte in range(256)
-]
-ESCAPES[9], ESCAPES[10], ESCAPES[13], ESCAPES[92] = b"\\t", b"\\n", b"\\r", b"\\\\"
-
-
-def escape_path(path):
-    return b"".join(ESCAPES[byte] for byte in path)
-
-
-def human_size(kib):
-    if kib == 0:
-        return "0", "B"
-    if kib < 1024:
-        return str(kib), "KiB"
-    scale = 1
-    for unit in ("MiB", "GiB", "TiB", "PiB", "EiB", "ZiB"):
-        scale *= 1024
-        tenths = (kib * 10 + scale // 2) // scale
-        if tenths < 10240:
-            break
-    return f"{tenths // 10}.{tenths % 10}", unit
-
-
 def pick(rows):
-    fzf = shutil.which("fzf")
-    if not fzf or not os.path.isabs(fzf):
-        sys.exit("devjunk: fzf required; use --list")
+    from disk_picker import escape_path, human_size, pick_record
 
     records = {}
     for size, path in rows:
@@ -140,33 +97,12 @@ def pick(rows):
         records[f"{value:>6} {unit:<3}  ".encode() + escaped + b"\n"] = escaped
 
     value, unit = human_size(sum(size for size, _ in rows))
-    args = [
-        "/bin/bash", "-p", "-c", 'source "$1" && shift && styled_fzf "$@"',
-        "devjunk", os.path.join(lib, "styled-fzf.sh"), fzf,
-        "--tall", "--no-sort", "--bind=enter:accept-non-empty",
-        f"--prompt=Generated artifacts   {value} {unit} > ",
-        "--header=Enter print   Esc quit",
-    ]
-    result = subprocess.run(args, input=b"".join(records), stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL)
-    if result.returncode in (130, -signal.SIGINT):
+    selected = pick_record(
+        "devjunk", records, f"Generated artifacts   {value} {unit} > ", "Enter print   Esc quit",
+    )
+    if selected is None:
         return None
-    if result.returncode or result.stdout not in records:
-        sys.exit("devjunk: fzf failed or returned an invalid selection; use --list")
-    return records[result.stdout] + b"\n"
-
-
-def write_output(output):
-    try:
-        sys.stdout.buffer.write(output)
-        sys.stdout.flush()
-    except OSError as error:
-        # Python flushes stdout again at shutdown.
-        with open(os.devnull, "wb") as sink:
-            os.dup2(sink.fileno(), sys.stdout.fileno())
-        if not isinstance(error, BrokenPipeError):
-            sys.exit("devjunk: could not write output")
-    return 0
+    return records[selected] + b"\n"
 
 
 def main(args):
@@ -181,16 +117,17 @@ def main(args):
     signal.signal(signal.SIGHUP, terminate)
 
     from devjunk_scan import ROOTS
+    from disk_picker import escape_path, sanitize_environment, write_output
 
     if args in (["-h"], ["--help"]):
-        return write_output(help_text(ROOTS))
+        return write_output("devjunk", help_text(ROOTS))
     try:
         listing, label = parse_args(args, ROOTS)
     except ValueError:
         print(USAGE, file=sys.stderr)
         return 2
 
-    sanitize_environment()
+    sanitize_environment("devjunk")
     rows = audit(label)
     if not rows:
         return 0
@@ -202,7 +139,7 @@ def main(args):
         output = pick(rows)
         if output is None:
             return 0
-    return write_output(output)
+    return write_output("devjunk", output)
 
 
 if __name__ == "__main__":

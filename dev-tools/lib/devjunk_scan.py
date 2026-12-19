@@ -68,7 +68,10 @@ def _root_path(label):
 
 
 @contextmanager
-def _directory(root, parts=()):
+def open_directory(root, parts=()):
+    """Yield a no-follow directory fd for a prevalidated absolute root and
+    relative parts, rejecting device changes below the root.
+    """
     # Keep only the current ancestor pinned, even for very long configured paths.
     root_parts = root.split(b"/")[1:]
     fd = os.open("/", DIRECTORY_FLAGS)
@@ -94,7 +97,7 @@ def _open_roots(stack, label):
         if root in roots:
             continue
         try:
-            fd = stack.enter_context(_directory(root))
+            fd = stack.enter_context(open_directory(root))
         except FileNotFoundError:
             if label is not None or f"DEVJUNK_{name.upper()}_ROOT" in os.environ:
                 raise
@@ -159,7 +162,7 @@ def open_artifact(artifact: Artifact):
     for index, part in enumerate(parts):
         if not part or not _eligible(artifact.label, parts[:index], part):
             raise ValueError
-    with _directory(artifact.root, parts) as fd:
+    with open_directory(artifact.root, parts) as fd:
         info = os.stat(b".", dir_fd=fd)
         if (info.st_dev, info.st_ino) != (artifact.device, artifact.inode):
             raise ValueError

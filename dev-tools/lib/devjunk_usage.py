@@ -1,4 +1,4 @@
-"""Measure allocated KiB for pinned devjunk artifact directories."""
+"""Measure allocated KiB for pinned devjunk and devsize directories."""
 
 import os
 import resource
@@ -58,21 +58,22 @@ def _batch_sizes(binary, flags, fds, timeout):
     return sizes
 
 
-def measure(artifacts: list[devjunk_scan.Artifact]) -> list[int]:
-    """Return allocated KiB in discovery order; hardlinks are charged once per batch."""
-    if not artifacts:
+def measure(items, open_directory=devjunk_scan.open_artifact, *, count_links=False) -> list[int]:
+    """Return KiB in input order; count hard links once per batch unless charged per name."""
+    if not items:
         return []
     bdu = _optional_bdu()
+    link_flags = ["-l"] if count_links else []
     sizes = []
-    for start in range(0, len(artifacts), BATCH_SIZE):
+    for start in range(0, len(items), BATCH_SIZE):
         with ExitStack() as stack:
-            fds = [stack.enter_context(devjunk_scan.open_artifact(artifact))
-                   for artifact in artifacts[start:start + BATCH_SIZE]]
+            fds = [stack.enter_context(open_directory(item))
+                   for item in items[start:start + BATCH_SIZE]]
             if bdu:
                 try:
-                    sizes.extend(_batch_sizes(bdu, ["--no-tui", "-sk", "-x"], fds, 10))
+                    sizes.extend(_batch_sizes(bdu, ["--no-tui", "-sk", "-x", *link_flags], fds, 10))
                     continue
                 except TOOL_ERRORS:
                     bdu = None
-            sizes.extend(_batch_sizes(shutil.which("du"), ["-skPx"], fds, 120))
+            sizes.extend(_batch_sizes(shutil.which("du"), ["-skPx", *link_flags], fds, 120))
     return sizes

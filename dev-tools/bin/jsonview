@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -I
+
+import os
+import stat
+import subprocess
+import sys
+
+
+sys.dont_write_bytecode = True
+base = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(base, "lib"))
+
+MAX_BYTES = 1024 * 1024
+USAGE = "Usage: jsonview [--list] [--] [FILE|-]"
+HELP = """Read one UTF-8 JSON document from a local regular file or piped stdin
+(omit FILE or use -). Use -- before a filename starting with a dash.
+Limits: 1 MiB, depth 64 (root 0), 50,000 values including the root.
+Duplicate keys, unpaired surrogates, NaN and Infinity are errors.
+
+  --list  Print PATH<TAB>SUMMARY, root first, depth-first in input order.
+          Up to 200 rows plus a truncation marker; 160 characters per field.
+          Automatic without a terminal on stdout or a controlling terminal.
+  -h, --help  Show this help.
+
+Enter opens a child. Ctrl-B goes back or quits at the root. Esc/Ctrl-C cancels.
+Ctrl-Y copies compact redacted JSON; Ctrl-P copies the full path. Both exit
+after copying via wl-copy. Nothing is copied automatically.
+
+Requires Linux and Python 3.10+. Browsing needs Bash, fzf, /proc and memfd.
+Preview at 64 columns and 20 rows or larger: up to 60 lines, 512 characters
+each. Optional bjq then jq format values up to 64 KiB; otherwise compact JSON.
+Optional bat adds syntax highlighting.
+
+Sensitive fields and credential-like strings are redacted before display
+or copying. Redaction can miss secrets or hide harmless data. Use sanitized
+input; clipboard managers may retain copies.
+Exit status: 0 success or cancellation, 1 data or tool error, 2 usage error."""
+
+
+def parse_args(args):
+    listing = args[:1] == ["--list"]
+    if listing:
+        args = args[1:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    elif args and args[0].startswith("-") and args[0] != "-":
+        raise ValueError
+    if len(args) > 1 or (args and not args[0]):
+        raise ValueError
+    path = args[0] if args else "-"
+    if path == "-" and os.isatty(0):
+        raise ValueError
+    return listing, path
+
+
+def read_document(path):
+    if path == "-":
+        if sys.stdin is None:
+            raise OSError
+        data = sys.stdin.buffer.read(MAX_BYTES + 1)
+    else:
+        # A FIFO must not block open, even if swapped in after the type check.
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise OSError
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError
+            data = stream.read(MAX_BYTES + 1)
+    if not data or len(data) > MAX_BYTES:
+        raise ValueError
+    return data
+
+
+def has_terminal():
+    if not os.isatty(1):
+        return False
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        return os.isatty(fd)
+    finally:
+        os.close(fd)
+
+
+def sanitize_environment():
+    env = os.environ
+    # An empty PATH searches the working directory; never fall back to it.
+    env["PATH"] = os.pathsep.join(
+        entry for entry in env.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)
+    ) or os.devnull
+    env["SHELL"] = "/bin/bash"
+    for name in list(env):
+        if name.startswith(("FZF_", "BAT_", "BASH_", "JQ_", "BJQ_")) or name in (
+            "BASHOPTS", "SHELLOPTS", "ENV", "CDPATH", "GLOBIGNORE",
+        ):
+            del env[name]
+
+
+def main(args):
+    if args in (["-h"], ["--help"]):
+        print(USAGE)
+        print(HELP)
+        return 0
+    try:
+        listing, path = parse_args(args)
+    except ValueError:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    from jsonview_data import load_document, list_rows
+
+    try:
+        root = load_document(read_document(path))
+    except OSError:
+        sys.exit("jsonview: cannot read input; use a regular file or piped stdin")
+    except (ValueError, RecursionError):
+        sys.exit("jsonview: invalid or unsafe JSON, or input exceeds limits")
+
+    if listing or not has_terminal():
+        for row in list_rows(root):
+            sys.stdout.buffer.write((row + "\n").encode("utf-8"))
+        return 0
+
+    sanitize_environment()
+    from jsonview_picker import browse
+
+    browse(root)
+    return 0
+
+
+def discard_stdout():
+    # Python retries buffered writes at shutdown, even after a failed flush.
+    if sys.stdout is not None:
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+
+
+if __name__ == "__main__":
+    try:
+        if sys.stdout is None:
+            raise OSError
+        status = main(sys.argv[1:])
+        sys.stdout.flush()
+        sys.exit(status)
+    except (BrokenPipeError, KeyboardInterrupt):
+        discard_stdout()
+        sys.exit(0)
+    except (ImportError, OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        discard_stdout()
+        sys.exit("jsonview: operation failed; check input and required tools")
